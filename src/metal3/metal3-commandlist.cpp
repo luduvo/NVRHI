@@ -20,6 +20,13 @@ namespace nvrhi::metal3
     static constexpr size_t c_ArgumentTablePageSize = 1024 * 1024;
     static constexpr size_t c_ArgumentTableInitialPageCount = 3;
 
+    static_assert(sizeof(EncodedDescriptorEntry) == sizeof(IRDescriptorTableEntry),
+        "EncodedDescriptorEntry must match IRDescriptorTableEntry size");
+    static_assert(offsetof(EncodedDescriptorEntry, gpuVA) == offsetof(IRDescriptorTableEntry, gpuVA) &&
+        offsetof(EncodedDescriptorEntry, textureViewID) == offsetof(IRDescriptorTableEntry, textureViewID) &&
+        offsetof(EncodedDescriptorEntry, metadata) == offsetof(IRDescriptorTableEntry, metadata),
+        "EncodedDescriptorEntry layout must match IRDescriptorTableEntry");
+
     struct IcbIndexedIndirectParams
     {
         uint32_t maxDrawCount = 0;
@@ -1075,18 +1082,7 @@ namespace nvrhi::metal3
         if (!set)
             return nullptr;
 
-        for (const MetalBindingResource& entry : set->entries)
-        {
-            if (entry.type == ResourceType::None ||
-                entry.type == ResourceType::SamplerFeedbackTexture_UAV ||
-                !matchesMscArgumentType(entry.type, planEntry.argumentType))
-                continue;
-
-            if (entry.slot + entry.arrayElement == planEntry.slot)
-                return &entry;
-        }
-
-        return nullptr;
+        return set->findEntry(planEntry.argumentType, planEntry.slot);
     }
 
     bool CommandList::encodeArgumentTableEntry(IRDescriptorTableEntry* entry, const MetalBindingResource& resource)

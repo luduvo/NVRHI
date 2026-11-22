@@ -1,10 +1,60 @@
 #include "metal3-backend.h"
 #include <algorithm>
+#include <atomic>
+#include <cstring>
 #include <cstdlib>
 #include <sstream>
+#include <unordered_set>
 
 namespace nvrhi::metal3
 {
+    static constexpr uint32_t kMaxDirectSlotTableSize = 4096;
+
+    static bool isSrvResourceType(ResourceType type)
+    {
+        return type == ResourceType::Texture_SRV ||
+            type == ResourceType::TypedBuffer_SRV ||
+            type == ResourceType::StructuredBuffer_SRV ||
+            type == ResourceType::RawBuffer_SRV ||
+            type == ResourceType::RayTracingAccelStruct;
+    }
+
+    static bool isUavResourceType(ResourceType type)
+    {
+        return type == ResourceType::Texture_UAV ||
+            type == ResourceType::TypedBuffer_UAV ||
+            type == ResourceType::StructuredBuffer_UAV ||
+            type == ResourceType::RawBuffer_UAV ||
+            type == ResourceType::SamplerFeedbackTexture_UAV;
+    }
+
+    static bool resourceTypeToMscArgumentType(ResourceType type, MscArgumentType& outType)
+    {
+        if (type == ResourceType::None || type == ResourceType::SamplerFeedbackTexture_UAV)
+            return false;
+        if (isSrvResourceType(type))
+        {
+            outType = MscArgumentType::SRV;
+            return true;
+        }
+        if (isUavResourceType(type))
+        {
+            outType = MscArgumentType::UAV;
+            return true;
+        }
+        if (type == ResourceType::ConstantBuffer || type == ResourceType::VolatileConstantBuffer)
+        {
+            outType = MscArgumentType::CBV;
+            return true;
+        }
+        if (type == ResourceType::Sampler)
+        {
+            outType = MscArgumentType::Sampler;
+            return true;
+        }
+        return false;
+    }
+    
     static bool argumentTypeMatchesResourceType(MscArgumentType argumentType, ResourceType resourceType)
     {
         switch (argumentType)
@@ -124,8 +174,40 @@ namespace nvrhi::metal3
         }
     }
 
+    // Matches IRDescriptorTableSetBufferView/SetTexture/SetSampler in metal_irconverter_runtime.h
+    // (verified by static_assert in metal3-commandlist.cpp).
+    static EncodedDescriptorEntry preEncodeBufferDescriptor(id<MTLBuffer> buffer, NSUInteger offset, NSUInteger size)
+    {
+        // kIRBufSizeMask = 0xffffffffULL, kIRBufSizeOffset = 0, typedBuffer = false, textureViewOffsetInElements = 0
+        EncodedDescriptorEntry entry;
+        entry.gpuVA = buffer.gpuAddress + uint64_t(offset);
+        entry.textureViewID = 0;
+        entry.metadata = uint64_t(size) & 0xffffffffULL;
+        return entry;
+    }
+
+    static EncodedDescriptorEntry preEncodeTextureDescriptor(id<MTLTexture> texture)
+    {
+        EncodedDescriptorEntry entry;
+        entry.gpuVA = 0;
+        entry.textureViewID = texture.gpuResourceID._impl;
+        entry.metadata = 0;
+        return entry;
+    }
+
+    static EncodedDescriptorEntry preEncodeSamplerDescriptor(id<MTLSamplerState> sampler, float lodBias)
+    {
+        EncodedDescriptorEntry entry;
+        entry.gpuVA = sampler.gpuResourceID._impl;
+        entry.textureViewID = 0;
+        uint32_t encodedLodBias = 0;
+        std::memcpy(&encodedLodBias, &lodBias, sizeof(float));
+        entry.metadata = encodedLodBias;
+        return entry;
+    }
+
     // create a metal resource cache per nvrhi binding item
-    static MetalBindingResource normalizeBindingResource(const BindingSetItem& item, uint32_t registerSpace)
+    static MetalBindingResource normalizeBindingResource(const BindingSetItem& item, uint32_t registerSpace, bool& outHasDynamicNativeResource)
     {
         MetalBindingResource entry;
         entry.type = item.type;
@@ -145,14 +227,35 @@ namespace nvrhi::metal3
         {
             auto* texture = static_cast<Texture*>(item.resourceHandle);
             entry.texture = texture ? texture->getView(item.format, item.subresources, item.dimension) : nil;
+            if (texture)
+            {
+                // Render targets and UAV textures can be written by GPU passes within a
+                // command buffer and therefore always participate in hazard tracking.
+                // Pure read-only textures (e.g. the 1024-slot bindless gTextures array)
+                // only need residency (covered by MTLResidencySet) unless written via
+                // blit in the same command buffer.
+                entry.isHazardTracked = texture->desc.isRenderTarget || texture->desc.isUAV || !texture->ownsTexture;
+                if (!texture->ownsTexture)
+                    outHasDynamicNativeResource = true;
+                else if (entry.texture)
+                {
+                    entry.preEncodedEntry = preEncodeTextureDescriptor(entry.texture);
+                    entry.hasPreEncodedEntry = true;
+                }
+            }
             break;
         }
-        // for samplers, extract and store id<MTLSamplerState + mip bias
+        // for samplers, extract and store id<MTLSamplerState> + mip bias
         case ResourceType::Sampler:
         {
             auto* sampler = static_cast<Sampler*>(item.resourceHandle);
             entry.sampler = sampler ? sampler->sampler : nil;
             entry.samplerMipBias = sampler ? sampler->desc.mipBias : 0.f;
+            if (entry.sampler)
+            {
+                entry.preEncodedEntry = preEncodeSamplerDescriptor(entry.sampler, entry.samplerMipBias);
+                entry.hasPreEncodedEntry = true;
+            }
             break;
         }
 
@@ -173,6 +276,12 @@ namespace nvrhi::metal3
                 entry.buffer = buffer->buffer;
                 entry.bufferOffset = NSUInteger(range.byteOffset);
                 entry.bufferSize = NSUInteger(range.byteSize);
+                entry.isHazardTracked = true;
+                if (item.type != ResourceType::VolatileConstantBuffer && entry.buffer)
+                {
+                    entry.preEncodedEntry = preEncodeBufferDescriptor(entry.buffer, entry.bufferOffset, entry.bufferSize);
+                    entry.hasPreEncodedEntry = true;
+                }
             }
             break;
         }
@@ -181,6 +290,20 @@ namespace nvrhi::metal3
         }
 
         return entry;
+    }
+
+    const MetalBindingResource* BindingSet::findEntry(MscArgumentType argumentType, uint32_t slot) const
+    {
+        const uint8_t typeIndex = uint8_t(argumentType);
+        const auto& directTable = slotToEntryIndex[typeIndex];
+        if (slot < directTable.size())
+        {
+            const uint32_t entryIndex = directTable[slot];
+            return entryIndex != ~0u ? &entries[entryIndex] : nullptr;
+        }
+        const auto& overflow = overflowSlotToEntryIndex[typeIndex];
+        auto it = overflow.find(slot);
+        return it != overflow.end() ? &entries[it->second] : nullptr;
     }
     SamplerHandle Device::createSampler(const SamplerDesc& d)
     {
@@ -215,9 +338,12 @@ namespace nvrhi::metal3
 
     BindingSetHandle Device::createBindingSet(const BindingSetDesc& desc, IBindingLayout* layout)
     {
+        static std::atomic<uint64_t> nextBindingSetId{ 1 };
+
         BindingSet* set = new BindingSet();
         set->desc = desc;
         set->layout = layout;
+        set->uniqueId = nextBindingSetId.fetch_add(1, std::memory_order_relaxed);
         set->version = 1;
 
         uint32_t registerSpace = 0;
@@ -226,12 +352,94 @@ namespace nvrhi::metal3
 
         set->resources.reserve(desc.bindings.size());
         set->entries.reserve(desc.bindings.size());
+
+        std::array<uint32_t, 4> maxDirectSlot{};
+        std::array<bool, 4> hasDirectSlot{};
+
         for (const BindingSetItem& item : desc.bindings)
         {
             if (item.resourceHandle)
                 set->resources.emplace_back(item.resourceHandle);
 
-            set->entries.push_back(normalizeBindingResource(item, registerSpace));
+            MetalBindingResource normalized = normalizeBindingResource(item, registerSpace, set->hasDynamicNativeResource);
+            const uint32_t entryIndex = uint32_t(set->entries.size());
+            set->entries.push_back(std::move(normalized));
+
+            MscArgumentType argType = MscArgumentType::SRV;
+            if (resourceTypeToMscArgumentType(item.type, argType))
+            {
+                const uint32_t effectiveSlot = item.slot + item.arrayElement;
+                if (effectiveSlot < kMaxDirectSlotTableSize)
+                {
+                    const uint8_t ti = uint8_t(argType);
+                    if (!hasDirectSlot[ti] || effectiveSlot > maxDirectSlot[ti])
+                    {
+                        maxDirectSlot[ti] = effectiveSlot;
+                        hasDirectSlot[ti] = true;
+                    }
+                }
+            }
+        }
+
+        for (uint8_t ti = 0; ti < 4; ++ti)
+        {
+            if (hasDirectSlot[ti])
+                set->slotToEntryIndex[ti].assign(size_t(maxDirectSlot[ti]) + 1u, ~0u);
+        }
+
+        std::unordered_set<const void*> seenRead;
+        std::unordered_set<const void*> seenHazardRead;
+        std::unordered_set<const void*> seenReadWrite;
+
+        for (uint32_t entryIndex = 0; entryIndex < set->entries.size(); ++entryIndex)
+        {
+            const MetalBindingResource& entry = set->entries[entryIndex];
+
+            MscArgumentType argType = MscArgumentType::SRV;
+            if (resourceTypeToMscArgumentType(entry.type, argType))
+            {
+                const uint32_t effectiveSlot = entry.slot + entry.arrayElement;
+                const uint8_t ti = uint8_t(argType);
+                if (effectiveSlot < set->slotToEntryIndex[ti].size())
+                {
+                    if (set->slotToEntryIndex[ti][effectiveSlot] == ~0u)
+                        set->slotToEntryIndex[ti][effectiveSlot] = entryIndex;
+                }
+                else
+                {
+                    set->overflowSlotToEntryIndex[ti].emplace(effectiveSlot, entryIndex);
+                }
+            }
+
+            if (entry.type == ResourceType::VolatileConstantBuffer)
+            {
+                set->hasVolatileBuffers = true;
+                set->volatileBufferEntryIndices.push_back(entryIndex);
+                continue;
+            }
+
+            id<MTLResource> nativeRes = nil;
+            if (entry.texture)
+                nativeRes = entry.texture;
+            else if (entry.buffer)
+                nativeRes = entry.buffer;
+
+            if (!nativeRes)
+                continue;
+
+            const void* ptr = (__bridge const void*)nativeRes;
+            if ((entry.usage & MTLResourceUsageWrite) != 0)
+            {
+                if (seenReadWrite.insert(ptr).second)
+                    set->uniqueReadWriteResources.push_back(nativeRes);
+            }
+            else
+            {
+                if (seenRead.insert(ptr).second)
+                    set->uniqueReadResources.push_back(nativeRes);
+                if (entry.isHazardTracked && seenHazardRead.insert(ptr).second)
+                    set->uniqueHazardTrackedReadResources.push_back(nativeRes);
+            }
         }
 
         return BindingSetHandle::Create(set);

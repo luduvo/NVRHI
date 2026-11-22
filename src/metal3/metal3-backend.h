@@ -120,6 +120,15 @@ namespace nvrhi::metal3
         void* cpuAddress = nullptr;
     };
 
+    // binary identical to IRDescriptorTableEntry so BindingSet can pre encode
+    // immutable descriptors without pulling IR runtime headers into every TU.
+    struct EncodedDescriptorEntry
+    {
+        uint64_t gpuVA = 0;
+        uint64_t textureViewID = 0;
+        uint64_t metadata = 0;
+    };
+
     struct MetalArgumentTableCacheEntry
     {
         MetalArgumentTableCacheKey key;
@@ -171,7 +180,7 @@ namespace nvrhi::metal3
         size_t writtenSize = 0;
     };
 
-    // metal resource cache per nvrhi binding item
+        // metal resource cache per nvrhi binding item
     struct MetalBindingResource
     {
         ResourceType type = ResourceType::None;
@@ -189,6 +198,9 @@ namespace nvrhi::metal3
         float samplerMipBias = 0.f;
 
         MTLResourceUsage usage = MTLResourceUsageRead;
+        EncodedDescriptorEntry preEncodedEntry{};
+        bool hasPreEncodedEntry = false;
+        bool isHazardTracked = true;
     };
 
     class UploadManager
@@ -463,7 +475,20 @@ namespace nvrhi::metal3
         BindingLayoutHandle layout;
         std::vector<ResourceHandle> resources;
         std::vector<MetalBindingResource> entries;
+        uint64_t uniqueId = 0;
         uint64_t version = 1;
+
+        std::array<std::vector<uint32_t>, 4> slotToEntryIndex;
+        std::array<std::unordered_map<uint32_t, uint32_t>, 4> overflowSlotToEntryIndex;
+
+        std::vector<__unsafe_unretained id<MTLResource>> uniqueReadResources;
+        std::vector<__unsafe_unretained id<MTLResource>> uniqueHazardTrackedReadResources;
+        std::vector<__unsafe_unretained id<MTLResource>> uniqueReadWriteResources;
+        std::vector<uint32_t> volatileBufferEntryIndices;
+        bool hasVolatileBuffers = false;
+        bool hasDynamicNativeResource = false;
+
+        const MetalBindingResource* findEntry(MscArgumentType argumentType, uint32_t slot) const;
         const BindingSetDesc* getDesc() const override { return &desc; }
         IBindingLayout* getLayout() const override { return layout; }
     };
