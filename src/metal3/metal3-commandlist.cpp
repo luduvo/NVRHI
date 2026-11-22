@@ -36,7 +36,7 @@ namespace nvrhi::metal3
         uint32_t indexBufferOffset = 0;
         uint32_t primitiveType = 0;
         uint32_t drawArgumentsBindPoint = c_IrDrawArgumentsBindPoint;
-        uint32_t pad = 0;
+        uint32_t icbBaseIndex = 0;
     };
 
     struct GeometryIndirectParams
@@ -73,6 +73,8 @@ namespace nvrhi::metal3
         uint32_t hasMeshArgumentTable = 0;
         uint32_t hasFragmentArgumentTable = 0;
         uint32_t gsInstanceCount = 1;
+        uint32_t icbBaseIndex = 0;
+        uint32_t pad = 0;
     };
 
     struct GeometryIndexedIndirectCountIcbFillState
@@ -419,6 +421,8 @@ namespace nvrhi::metal3
                 uint hasMeshArgumentTable;
                 uint hasFragmentArgumentTable;
                 uint gsInstanceCount;
+                uint icbBaseIndex;
+                uint pad;
             };
 
             struct IcbArgumentBuffer
@@ -573,10 +577,13 @@ namespace nvrhi::metal3
                 // range. Thread 0 converts NVRHI's count buffer into that range,
                 // keeping the whole counted draw on GPU without a readback.
                 if (tid == 0)
-                    executionRange[0] = uint2(0, gpuCount);
+                    executionRange[0] = uint2(params.icbBaseIndex, gpuCount);
 
                 if (tid >= gpuCount)
                     return;
+
+                render_command command(icbArgumentBuffer.icb, params.icbBaseIndex + tid);
+                command.reset();
 
                 // Each live thread owns one D3D/NVRHI indexed indirect record.
                 // The helper expands that compact draw record into the two
@@ -603,8 +610,7 @@ namespace nvrhi::metal3
                 drawInfos[tid] = info;
                 drawParams[tid] = runtimeParams;
 
-                // Zero-sized draws still have valid runtime records, but do not
-                // need an ICB command because there is no mesh work to execute.
+                // Zero-sized draws stay reset as no-op ICB commands.
                 if (a.indexCount == 0 || a.instanceCount == 0)
                     return;
 
@@ -623,11 +629,6 @@ namespace nvrhi::metal3
                 // Geometry-emulation mesh shaders read the IR runtime draw
                 // metadata from object and mesh stages, matching the direct
                 // IRRuntimeDrawIndexedPrimitivesGeometryEmulation path.
-                // Because ICB commands do not inherit buffers in this path, the
-                // compute shader writes every table binding the replayed mesh draw
-                // will need: original vertex buffers, reflected argument tables,
-                // and the per-draw IRRuntime records generated above.
-                render_command command(icbArgumentBuffer.icb, tid);
                 command.set_object_buffer(vertexBufferTable, 0);
                 if (params.hasObjectArgumentTable != 0)
                     command.set_object_buffer(objectArgumentTable, kIRArgumentBufferBindPoint);
@@ -755,7 +756,7 @@ namespace nvrhi::metal3
                 uint indexBufferOffset;
                 uint primitiveType;
                 uint drawArgumentsBindPoint;
-                uint pad;
+                uint icbBaseIndex;
             };
 
             struct IcbArgumentBuffer
@@ -802,21 +803,22 @@ namespace nvrhi::metal3
                 // Metal executes an ICB over an explicit range. write that range from
                 // the GPU count buffer so the render pass never needs a CPU readback.
                 if (tid == 0)
-                    executionRange[0] = uint2(0, gpuCount);
+                    executionRange[0] = uint2(params.icbBaseIndex, gpuCount);
 
                 if (tid >= gpuCount)
                     return;
+
+                render_command command(icbArgumentBuffer.icb, params.icbBaseIndex + tid);
 
                 device const DrawIndexedIndirectArguments* args =
                     reinterpret_cast<device const DrawIndexedIndirectArguments*>(indirectParams + params.paramOffsetBytes);
                 const DrawIndexedIndirectArguments a = args[tid];
 
                 if (a.indexCount == 0 || a.instanceCount == 0)
+                {
+                    command.reset();
                     return;
-
-                // One compute thread writes one render command into the same slot as
-                // its source indirect argument.
-                render_command command(icbArgumentBuffer.icb, tid);
+                }
 
                 // Metal Shader Converter reads D3D draw parameters from this runtime
                 // bind point. Point every ICB command at its own source indirect args.
@@ -969,80 +971,27 @@ namespace nvrhi::metal3
     static MetalArgumentTableCacheKey makeArgumentTableCacheKey(const MetalStageBindingPlan& plan, const BindingSetVector& bindingSets)
     {
         MetalArgumentTableCacheKey key;
-        key.plan = &plan;
-        key.bindingSets.reserve(bindingSets.size());
-        key.bindingSetVersions.reserve(bindingSets.size());
-
-        for (IBindingSet* bindingSet : bindingSets)
+        key.planId = plan.uniqueId;
+        const uint32_t count = std::min<uint32_t>(uint32_t(bindingSets.size()), c_MaxBindingLayouts);
+        key.bindingSetCount = count;
+        for (uint32_t i = 0; i < count; ++i)
         {
-            auto* set = static_cast<BindingSet*>(bindingSet);
-            key.bindingSets.push_back(set);
-            key.bindingSetVersions.push_back(set ? set->version : 0);
+            auto* set = static_cast<BindingSet*>(bindingSets[i]);
+            key.bindingSetIds[i] = set ? set->uniqueId : 0;
         }
-
         return key;
     }
 
-    static bool isVolatileConstantBufferPlanEntry(const MetalBindingPlanEntry& planEntry)
+    static bool bindingSetsHaveDynamicNativeResources(const MetalStageBindingPlan& plan, const BindingSetVector& bindingSets)
     {
-        return planEntry.layoutMatched &&
-            planEntry.argumentType == MscArgumentType::CBV &&
-            planEntry.layoutType == ResourceType::VolatileConstantBuffer;
-    }
-
-    static bool planContainsVolatileConstantBuffer(const MetalStageBindingPlan& plan)
-    {
-        for (const MetalBindingPlanEntry& entry : plan.entries)
+        for (uint32_t i = 0; i < bindingSets.size() && i < c_MaxBindingLayouts; ++i)
         {
-            if (isVolatileConstantBufferPlanEntry(entry))
+            if ((plan.usedLayoutMask & (1u << i)) == 0)
+                continue;
+            auto* set = static_cast<BindingSet*>(bindingSets[i]);
+            if (set && set->hasDynamicNativeResource)
                 return true;
         }
-
-        return false;
-    }
-
-    static bool isSrvType(ResourceType type)
-    {
-        return type == ResourceType::Texture_SRV ||
-            type == ResourceType::TypedBuffer_SRV ||
-            type == ResourceType::StructuredBuffer_SRV ||
-            type == ResourceType::RawBuffer_SRV;
-    }
-
-    static bool isUavType(ResourceType type)
-    {
-        return type == ResourceType::Texture_UAV ||
-            type == ResourceType::TypedBuffer_UAV ||
-            type == ResourceType::StructuredBuffer_UAV ||
-            type == ResourceType::RawBuffer_UAV;
-    }
-
-    static bool isBufferType(ResourceType type)
-    {
-        return type == ResourceType::ConstantBuffer ||
-            type == ResourceType::VolatileConstantBuffer ||
-            type == ResourceType::TypedBuffer_SRV ||
-            type == ResourceType::TypedBuffer_UAV ||
-            type == ResourceType::StructuredBuffer_SRV ||
-            type == ResourceType::StructuredBuffer_UAV ||
-            type == ResourceType::RawBuffer_SRV ||
-            type == ResourceType::RawBuffer_UAV;
-    }
-
-    static bool matchesMscArgumentType(ResourceType resourceType, MscArgumentType argumentType)
-    {
-        switch (argumentType)
-        {
-        case MscArgumentType::SRV:
-            return isSrvType(resourceType);
-        case MscArgumentType::UAV:
-            return isUavType(resourceType);
-        case MscArgumentType::CBV:
-            return resourceType == ResourceType::ConstantBuffer || resourceType == ResourceType::VolatileConstantBuffer;
-        case MscArgumentType::Sampler:
-            return resourceType == ResourceType::Sampler;
-        }
-
         return false;
     }
 
@@ -1087,14 +1036,24 @@ namespace nvrhi::metal3
 
     bool CommandList::encodeArgumentTableEntry(IRDescriptorTableEntry* entry, const MetalBindingResource& resource)
     {
+        if (resource.hasPreEncodedEntry)
+        {
+            std::memcpy(entry, &resource.preEncodedEntry, sizeof(IRDescriptorTableEntry));
+            return true;
+        }
+
         switch (resource.type)
         {
         case ResourceType::Texture_SRV:
         case ResourceType::Texture_UAV:
-            if (!resource.texture)
+        {
+            auto* tex = static_cast<Texture*>(resource.resource.Get());
+            id<MTLTexture> nativeTex = (tex && !tex->ownsTexture) ? tex->texture : resource.texture;
+            if (!nativeTex)
                 return false;
-            IRDescriptorTableSetTexture(entry, resource.texture, 0.f, 0);
+            IRDescriptorTableSetTexture(entry, nativeTex, 0.f, 0);
             return true;
+        }
         case ResourceType::Sampler:
             if (!resource.sampler)
                 return false;
@@ -1119,7 +1078,6 @@ namespace nvrhi::metal3
             view.textureViewOffsetInElements = 0;
             view.typedBuffer = false;
             IRDescriptorTableSetBufferView(entry, &view);
-            m_ReferencedNativeBuffers.push_back(volatileAllocation.allocation.buffer);
             return true;
         }
         case ResourceType::ConstantBuffer:
@@ -1148,78 +1106,171 @@ namespace nvrhi::metal3
         }
     }
 
-    void CommandList::useArgumentTableResource(id<MTLComputeCommandEncoder> encoder, const MetalBindingResource& resource)
-    {
-        switch (resource.type)
-        {
-        case ResourceType::Texture_SRV:
-        case ResourceType::Texture_UAV:
-            if (resource.texture)
-                [encoder useResource:resource.texture usage:resource.usage];
-            break;
-        case ResourceType::VolatileConstantBuffer:
-        {
-            auto* buffer = static_cast<Buffer*>(resource.resource.Get());
-            auto allocationIt = buffer ? m_VolatileBufferAllocations.find(buffer) : m_VolatileBufferAllocations.end();
-            if (allocationIt != m_VolatileBufferAllocations.end() && allocationIt->second.allocation.buffer)
-                [encoder useResource:allocationIt->second.allocation.buffer usage:MTLResourceUsageRead];
-            break;
-        }
-        default:
-            if (isBufferType(resource.type) && resource.buffer)
-                [encoder useResource:resource.buffer usage:resource.usage];
-            break;
-        }
-    }
-
-    void CommandList::useArgumentTableResource(id<MTLRenderCommandEncoder> encoder, const MetalBindingResource& resource, MTLRenderStages stages)
-    {
-        switch (resource.type)
-        {
-        case ResourceType::Texture_SRV:
-        case ResourceType::Texture_UAV:
-            if (resource.texture)
-                [encoder useResource:resource.texture usage:resource.usage stages:stages];
-            break;
-        case ResourceType::VolatileConstantBuffer:
-        {
-            auto* buffer = static_cast<Buffer*>(resource.resource.Get());
-            auto allocationIt = buffer ? m_VolatileBufferAllocations.find(buffer) : m_VolatileBufferAllocations.end();
-            if (allocationIt != m_VolatileBufferAllocations.end() && allocationIt->second.allocation.buffer)
-                [encoder useResource:allocationIt->second.allocation.buffer usage:MTLResourceUsageRead stages:stages];
-            break;
-        }
-        default:
-            if (isBufferType(resource.type) && resource.buffer)
-                [encoder useResource:resource.buffer usage:resource.usage stages:stages];
-            break;
-        }
-    }
-
-    // Similar to useArgumentTableResources with a render command encoder.
+    // Batched, deduplicated resource usage per BindingSet per encoder.
+    // When MTLResidencySet is active on the queue, immutable read-only textures
+    // (such as the 1024-slot bindless gTextures array) are already resident and
+    // require no per-encoder useResource: calls unless written by a blit in this
+    // same command buffer.
     void CommandList::useArgumentTableResources(id<MTLComputeCommandEncoder> encoder, const BindingSetVector& bindingSets, const MetalStageBindingPlan& plan)
     {
-        for (const MetalBindingPlanEntry& planEntry : plan.entries)
+        const bool residencyActive = m_Context.residencyManager && m_Context.residencyManager->isEnabled();
+        if (residencyActive && !m_BlitWrittenTextures.empty() && !m_ComputeEncoderBlitTexturesSynced)
         {
-            const MetalBindingResource* resource = findArgumentTableResource(bindingSets, planEntry);
-            if (resource)
-                useArgumentTableResource(encoder, *resource);
+            [encoder useResources:m_BlitWrittenTextures.data()
+                            count:m_BlitWrittenTextures.size()
+                            usage:MTLResourceUsageRead];
+            m_ComputeEncoderBlitTexturesSynced = true;
+        }
+
+        const uint32_t count = std::min<uint32_t>(uint32_t(bindingSets.size()), c_MaxBindingLayouts);
+        for (uint32_t layoutIndex = 0; layoutIndex < count; ++layoutIndex)
+        {
+            const uint8_t bit = uint8_t(1u << layoutIndex);
+            if ((plan.usedLayoutMask & bit) == 0)
+                continue;
+
+            auto* set = static_cast<BindingSet*>(bindingSets[layoutIndex]);
+            if (!set)
+                continue;
+
+            ComputeEncoderUsedBindingSet* tracked = nullptr;
+            for (ComputeEncoderUsedBindingSet& entry : m_ComputeEncoderUsedBindingSets)
+            {
+                if (entry.set == set)
+                {
+                    tracked = &entry;
+                    break;
+                }
+            }
+            if (!tracked)
+            {
+                m_ComputeEncoderUsedBindingSets.push_back(ComputeEncoderUsedBindingSet{ set, false, false });
+                tracked = &m_ComputeEncoderUsedBindingSets.back();
+            }
+
+            if ((plan.srvCbvLayoutMask & bit) != 0 && !tracked->readUsed)
+            {
+                const auto& readList = residencyActive ? set->uniqueHazardTrackedReadResources : set->uniqueReadResources;
+                if (!readList.empty())
+                {
+                    [encoder useResources:readList.data()
+                                    count:readList.size()
+                                    usage:MTLResourceUsageRead];
+                }
+                tracked->readUsed = true;
+            }
+
+            if ((plan.uavLayoutMask & bit) != 0 && !tracked->readWriteUsed)
+            {
+                if (!set->uniqueReadWriteResources.empty())
+                {
+                    [encoder useResources:set->uniqueReadWriteResources.data()
+                                    count:set->uniqueReadWriteResources.size()
+                                    usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+                }
+                tracked->readWriteUsed = true;
+            }
+
+            if (set->hasVolatileBuffers)
+            {
+                for (uint32_t entryIdx : set->volatileBufferEntryIndices)
+                {
+                    const MetalBindingResource& res = set->entries[entryIdx];
+                    auto* buffer = static_cast<Buffer*>(res.resource.Get());
+                    auto it = buffer ? m_VolatileBufferAllocations.find(buffer) : m_VolatileBufferAllocations.end();
+                    if (it != m_VolatileBufferAllocations.end() && it->second.allocation.buffer)
+                        [encoder useResource:it->second.allocation.buffer usage:MTLResourceUsageRead];
+                }
+            }
         }
     }
 
-    // After the descriptor table buffer is bound, tell Metal which native
-    // resources the table may reference for this render stage. Encoding the
-    // IRDescriptorTableEntry values makes the resources visible to the
-    // translated shader; useResource gives Metal explicit usage/stage
-    // information for hazard tracking, especially for resources reached
-    // indirectly through the table.
     void CommandList::useArgumentTableResources(id<MTLRenderCommandEncoder> encoder, const BindingSetVector& bindingSets, const MetalStageBindingPlan& plan, MTLRenderStages stages)
     {
-        for (const MetalBindingPlanEntry& planEntry : plan.entries)
+        const bool residencyActive = m_Context.residencyManager && m_Context.residencyManager->isEnabled();
+        if (residencyActive && !m_BlitWrittenTextures.empty())
         {
-            const MetalBindingResource* resource = findArgumentTableResource(bindingSets, planEntry);
-            if (resource)
-                useArgumentTableResource(encoder, *resource, stages);
+            const MTLRenderStages missingBlitStages = stages & ~m_RenderEncoderBlitTexturesSyncedStages;
+            if (missingBlitStages != 0)
+            {
+                [encoder useResources:m_BlitWrittenTextures.data()
+                                count:m_BlitWrittenTextures.size()
+                                usage:MTLResourceUsageRead
+                               stages:missingBlitStages];
+                m_RenderEncoderBlitTexturesSyncedStages |= missingBlitStages;
+            }
+        }
+
+        const uint32_t count = std::min<uint32_t>(uint32_t(bindingSets.size()), c_MaxBindingLayouts);
+        for (uint32_t layoutIndex = 0; layoutIndex < count; ++layoutIndex)
+        {
+            const uint8_t bit = uint8_t(1u << layoutIndex);
+            if ((plan.usedLayoutMask & bit) == 0)
+                continue;
+
+            auto* set = static_cast<BindingSet*>(bindingSets[layoutIndex]);
+            if (!set)
+                continue;
+
+            EncoderUsedBindingSet* tracked = nullptr;
+            for (EncoderUsedBindingSet& entry : m_RenderEncoderUsedBindingSets)
+            {
+                if (entry.set == set)
+                {
+                    tracked = &entry;
+                    break;
+                }
+            }
+            if (!tracked)
+            {
+                m_RenderEncoderUsedBindingSets.push_back(EncoderUsedBindingSet{ set, 0, 0 });
+                tracked = &m_RenderEncoderUsedBindingSets.back();
+            }
+
+            if ((plan.srvCbvLayoutMask & bit) != 0)
+            {
+                const MTLRenderStages missingRead = stages & ~tracked->readStages;
+                if (missingRead != 0)
+                {
+                    const auto& readList = residencyActive ? set->uniqueHazardTrackedReadResources : set->uniqueReadResources;
+                    if (!readList.empty())
+                    {
+                        [encoder useResources:readList.data()
+                                        count:readList.size()
+                                        usage:MTLResourceUsageRead
+                                       stages:missingRead];
+                    }
+                    tracked->readStages |= missingRead;
+                }
+            }
+
+            if ((plan.uavLayoutMask & bit) != 0)
+            {
+                const MTLRenderStages missingRW = stages & ~tracked->readWriteStages;
+                if (missingRW != 0)
+                {
+                    if (!set->uniqueReadWriteResources.empty())
+                    {
+                        [encoder useResources:set->uniqueReadWriteResources.data()
+                                        count:set->uniqueReadWriteResources.size()
+                                        usage:MTLResourceUsageRead | MTLResourceUsageWrite
+                                       stages:missingRW];
+                    }
+                    tracked->readWriteStages |= missingRW;
+                }
+            }
+
+            if (set->hasVolatileBuffers)
+            {
+                for (uint32_t entryIdx : set->volatileBufferEntryIndices)
+                {
+                    const MetalBindingResource& res = set->entries[entryIdx];
+                    auto* buffer = static_cast<Buffer*>(res.resource.Get());
+                    auto it = buffer ? m_VolatileBufferAllocations.find(buffer) : m_VolatileBufferAllocations.end();
+                    if (it != m_VolatileBufferAllocations.end() && it->second.allocation.buffer)
+                        [encoder useResource:it->second.allocation.buffer usage:MTLResourceUsageRead stages:stages];
+                }
+            }
         }
     }
 
@@ -1251,6 +1302,20 @@ namespace nvrhi::metal3
             chunk.cpuAddress = static_cast<uint8_t*>([buffer contents]);
             chunk.size = m_DefaultChunkSize;
             m_Chunks.push_back(chunk);
+            if (m_Context.residencyManager)
+                m_Context.residencyManager->addAllocation(buffer);
+        }
+    }
+
+    UploadManager::~UploadManager()
+    {
+        if (m_Context.residencyManager)
+        {
+            for (const Chunk& chunk : m_Chunks)
+            {
+                if (chunk.buffer)
+                    m_Context.residencyManager->removeAllocation(chunk.buffer);
+            }
         }
     }
     // called, from cmdList.open, and every upload allocation made during this command (when cmdList open) list gets tagged with m_ActiveSerial
@@ -1321,6 +1386,8 @@ namespace nvrhi::metal3
         chunk.cpuAddress = static_cast<uint8_t*>([buffer contents]);
         chunk.size = chunkSize;
         m_Chunks.push_back(chunk);
+        if (m_Context.residencyManager)
+            m_Context.residencyManager->addAllocation(buffer);
         m_CurrentChunk = m_Chunks.size() - 1;
         return &m_Chunks.back();
     }
@@ -1349,6 +1416,141 @@ namespace nvrhi::metal3
         return allocation;
     }
 
+    PersistentArgumentTableCache::PersistentArgumentTableCache(const MTL3Context& context)
+        : m_Context(context)
+        , m_CompletedSerial(std::make_shared<std::atomic<uint64_t>>(0))
+    {
+        m_Cache.reserve(128);
+    }
+
+    PersistentArgumentTableCache::~PersistentArgumentTableCache()
+    {
+        if (m_Context.residencyManager)
+        {
+            for (const Page& page : m_Pages)
+                if (page.buffer) m_Context.residencyManager->removeAllocation(page.buffer);
+            for (const RetiredPage& page : m_RetiredPages)
+                if (page.buffer) m_Context.residencyManager->removeAllocation(page.buffer);
+        }
+    }
+
+    void PersistentArgumentTableCache::beginCommandBuffer()
+    {
+        m_ActiveSerial = ++m_SubmittedSerial;
+        reclaimRetiredPages();
+    }
+
+    void PersistentArgumentTableCache::submitCommandBuffer(id<MTLCommandBuffer> commandBuffer)
+    {
+        if (!commandBuffer || m_ActiveSerial == 0)
+            return;
+
+        const uint64_t submittedSerial = m_ActiveSerial;
+        std::shared_ptr<std::atomic<uint64_t>> completedSerial = m_CompletedSerial;
+        [commandBuffer addCompletedHandler:^(id<MTLCommandBuffer>) {
+            uint64_t previousValue = completedSerial->load(std::memory_order_relaxed);
+            while (previousValue < submittedSerial &&
+                !completedSerial->compare_exchange_weak(previousValue, submittedSerial,
+                    std::memory_order_release, std::memory_order_relaxed))
+            {
+            }
+        }];
+    }
+
+    void PersistentArgumentTableCache::reclaimRetiredPages()
+    {
+        if (m_RetiredPages.empty())
+            return;
+        const uint64_t completed = m_CompletedSerial->load(std::memory_order_acquire);
+        auto it = m_RetiredPages.begin();
+        while (it != m_RetiredPages.end())
+        {
+            if (it->retireSerial <= completed)
+            {
+                if (m_Context.residencyManager && it->buffer)
+                    m_Context.residencyManager->removeAllocation(it->buffer);
+                it = m_RetiredPages.erase(it);
+            }
+            else
+            {
+                ++it;
+            }
+        }
+    }
+
+    void PersistentArgumentTableCache::resetCache()
+    {
+        for (Page& page : m_Pages)
+        {
+            if (page.buffer)
+                m_RetiredPages.push_back(RetiredPage{ page.buffer, m_ActiveSerial });
+        }
+        m_Pages.clear();
+        m_TotalBytes = 0;
+        m_Cache.clear();
+    }
+
+    bool PersistentArgumentTableCache::find(const MetalArgumentTableCacheKey& key, ArgumentTableAllocation& outAllocation) const
+    {
+        auto it = m_Cache.find(key);
+        if (it == m_Cache.end())
+            return false;
+        outAllocation = it->second;
+        return true;
+    }
+
+    ArgumentTableAllocation PersistentArgumentTableCache::allocate(size_t size, size_t alignment)
+    {
+        ArgumentTableAllocation allocation;
+        if (size == 0)
+            return allocation;
+
+        if (m_Cache.size() >= kMaxCachedTables || m_TotalBytes >= kMaxTotalBytes)
+            resetCache();
+
+        for (Page& page : m_Pages)
+        {
+            const size_t offset = alignUp(page.offset, alignment);
+            if (offset + size <= page.capacity)
+            {
+                allocation.buffer = page.buffer;
+                allocation.offset = NSUInteger(offset);
+                allocation.cpuAddress = page.cpuAddress + offset;
+                page.offset = offset + size;
+                return allocation;
+            }
+        }
+
+        const size_t pageSize = std::max(kPageSize, alignUp(size, alignment));
+        id<MTLBuffer> buffer = [m_Context.device newBufferWithLength:NSUInteger(pageSize)
+                                                             options:MTLResourceStorageModeShared];
+        if (!buffer)
+        {
+            m_Context.error("[nvrhi] Failed to allocate persistent Metal argument table page.");
+            return allocation;
+        }
+        if (m_Context.residencyManager)
+            m_Context.residencyManager->addAllocation(buffer);
+
+        Page page;
+        page.buffer = buffer;
+        page.cpuAddress = static_cast<uint8_t*>([buffer contents]);
+        page.capacity = pageSize;
+        page.offset = size;
+        m_Pages.push_back(page);
+        m_TotalBytes += pageSize;
+
+        allocation.buffer = buffer;
+        allocation.offset = 0;
+        allocation.cpuAddress = page.cpuAddress;
+        return allocation;
+    }
+
+    void PersistentArgumentTableCache::insert(const MetalArgumentTableCacheKey& key, const ArgumentTableAllocation& allocation)
+    {
+        m_Cache.emplace(key, allocation);
+    }
+
     bool TransientIndirectResourcePool::IndirectCommandBufferKey::operator==(const IndirectCommandBufferKey& other) const
     {
         return commandTypes == other.commandTypes &&
@@ -1368,6 +1570,23 @@ namespace nvrhi::metal3
         // in these slots only when an indirect path actually needs them.
         // no one in their sane mind goes beyond 3; less than 3 is fine here
         m_State->slots.resize(3);
+    }
+
+    TransientIndirectResourcePool::~TransientIndirectResourcePool()
+    {
+        if (m_Context.residencyManager)
+        {
+            std::lock_guard<std::mutex> lock(m_State->mutex);
+            for (const FrameSlot& slot : m_State->slots)
+            {
+                for (const BufferPage& p : slot.sharedPages)
+                    if (p.buffer) m_Context.residencyManager->removeAllocation(p.buffer);
+                for (const BufferPage& p : slot.privatePages)
+                    if (p.buffer) m_Context.residencyManager->removeAllocation(p.buffer);
+                for (const PooledIndirectCommandBuffer& icb : slot.indirectCommandBuffers)
+                    if (icb.commandBuffer) m_Context.residencyManager->removeAllocation(icb.commandBuffer);
+            }
+        }
     }
 
     void TransientIndirectResourcePool::beginCommandBuffer()
@@ -1401,6 +1620,8 @@ namespace nvrhi::metal3
             page.writeOffset = 0;
         for (BufferPage& page : slot.privatePages)
             page.writeOffset = 0;
+        for (PooledIndirectCommandBuffer& icb : slot.indirectCommandBuffers)
+            icb.writeOffset = 0;
     }
 
     void TransientIndirectResourcePool::submitCommandBuffer(id<MTLCommandBuffer> commandBuffer)
@@ -1475,6 +1696,8 @@ namespace nvrhi::metal3
             ? static_cast<uint8_t*>([buffer contents]) : nullptr;
         page.writeOffset = alignedSize;
         pageList.push_back(page);
+        if (m_Context.residencyManager)
+            m_Context.residencyManager->addAllocation(buffer);
 
         if (options == MTLResourceStorageModeShared)
             ++slot.stats.sharedPagesCreated;
@@ -1509,15 +1732,17 @@ namespace nvrhi::metal3
         return allocate(size, alignment, MTLResourceStorageModePrivate, &FrameSlot::privatePages);
     }
 
-    id<MTLIndirectCommandBuffer> TransientIndirectResourcePool::acquireIndirectCommandBuffer(
-        MTLIndirectCommandBufferDescriptor* descriptor, NSUInteger requiredCapacity, bool* wasCreated,
-        NSUInteger* capacityOut)
+    id<MTLIndirectCommandBuffer> TransientIndirectResourcePool::acquireIndirectCommandBufferRange(
+        MTLIndirectCommandBufferDescriptor* descriptor, NSUInteger requiredCount,
+        NSUInteger* outBaseIndex, bool* wasCreated, NSUInteger* capacityOut)
     {
+        if (outBaseIndex)
+            *outBaseIndex = 0;
         if (wasCreated)
             *wasCreated = false;
         if (capacityOut)
             *capacityOut = 0;
-        if (!descriptor || requiredCapacity == 0 || m_ActiveSlot == size_t(-1))
+        if (!descriptor || requiredCount == 0 || m_ActiveSlot == size_t(-1))
             return nil;
 
         IndirectCommandBufferKey key;
@@ -1530,27 +1755,30 @@ namespace nvrhi::metal3
         key.maxMeshBufferBindCount = descriptor.maxMeshBufferBindCount;
 
         FrameSlot& slot = m_State->slots[m_ActiveSlot];
-        for (const PooledIndirectCommandBuffer& pooled : slot.indirectCommandBuffers)
+        for (PooledIndirectCommandBuffer& pooled : slot.indirectCommandBuffers)
         {
-            if (pooled.key == key && pooled.capacity >= requiredCapacity)
+            if (pooled.key == key && pooled.writeOffset <= pooled.capacity &&
+                requiredCount <= pooled.capacity - pooled.writeOffset)
             {
-                // Reusing this ICB is safe because the containing slot belongs
-                // exclusively to the currently-recording command buffer.
+                const NSUInteger baseIndex = pooled.writeOffset;
+                pooled.writeOffset += requiredCount;
                 ++slot.stats.indirectCommandBuffersReused;
+                if (outBaseIndex)
+                    *outBaseIndex = baseIndex;
                 if (capacityOut)
                     *capacityOut = pooled.capacity;
                 return pooled.commandBuffer;
             }
         }
 
-        NSUInteger capacity = 1;
-        while (capacity < requiredCapacity && capacity <= std::numeric_limits<NSUInteger>::max() / 2)
+        // Suballocate multiple counted indirect draws from the same ICB within a
+        // frame slot so batched compute ICB fills never collide.
+        NSUInteger capacity = 256;
+        while (capacity < requiredCount && capacity <= std::numeric_limits<NSUInteger>::max() / 2)
             capacity <<= 1;
-        if (capacity < requiredCapacity)
-            capacity = requiredCapacity;
+        if (capacity < requiredCount)
+            capacity = requiredCount;
 
-        // ICBs cannot be suballocated by offset. Grow capacity geometrically
-        // and retain the complete object in this frame slot for later reuse.
         id<MTLIndirectCommandBuffer> commandBuffer =
             [m_Context.device newIndirectCommandBufferWithDescriptor:descriptor
                                                      maxCommandCount:capacity
@@ -1560,13 +1788,18 @@ namespace nvrhi::metal3
             m_Context.error("[metal3] failed to allocate transient indirect command buffer");
             return nil;
         }
+        if (m_Context.residencyManager)
+            m_Context.residencyManager->addAllocation(commandBuffer);
 
         PooledIndirectCommandBuffer pooled;
         pooled.key = key;
         pooled.capacity = capacity;
+        pooled.writeOffset = requiredCount;
         pooled.commandBuffer = commandBuffer;
         slot.indirectCommandBuffers.push_back(pooled);
         ++slot.stats.indirectCommandBuffersCreated;
+        if (outBaseIndex)
+            *outBaseIndex = 0;
         if (wasCreated)
             *wasCreated = true;
         if (capacityOut)
@@ -1580,6 +1813,7 @@ namespace nvrhi::metal3
             , m_UploadManager(context, params.uploadChunkSize, 0, false)
             , m_ArgumentTableManager(context, c_ArgumentTablePageSize, 0, false,
                 c_ArgumentTablePageSize, c_ArgumentTableInitialPageCount)
+            , m_PersistentArgumentTableCache(context)
             , m_TransientIndirectResources(context)
             , m_Desc(params) {}
         
@@ -1599,6 +1833,13 @@ namespace nvrhi::metal3
     id<MTLCommandBuffer> CommandList::getNativeCommandBuffer()
     {
         return trackedCmdBuffer;
+    }
+
+    id<MTLCommandBuffer> CommandList::takePendingCommandBuffer()
+    {
+        id<MTLCommandBuffer> cb = m_PendingSubmitCommandBuffer;
+        m_PendingSubmitCommandBuffer = nil;
+        return cb;
     }
 
     void CommandList::setTracyGpuScope(const char* name, const char* file, const char* function, uint32_t line, void* context)
@@ -1625,9 +1866,12 @@ namespace nvrhi::metal3
         for (const auto& sourceLocation : m_TracySourceLocations)
         {
             if (sourceLocation->line == m_TracyGpuScope.line &&
-                std::strcmp(sourceLocation->name ? sourceLocation->name : "", m_TracyGpuScope.name ? m_TracyGpuScope.name : "") == 0 &&
-                std::strcmp(sourceLocation->file ? sourceLocation->file : "", m_TracyGpuScope.file ? m_TracyGpuScope.file : "") == 0 &&
-                std::strcmp(sourceLocation->function ? sourceLocation->function : "", m_TracyGpuScope.function ? m_TracyGpuScope.function : "") == 0)
+                (sourceLocation->name == m_TracyGpuScope.name ||
+                 std::strcmp(sourceLocation->name ? sourceLocation->name : "", m_TracyGpuScope.name ? m_TracyGpuScope.name : "") == 0) &&
+                (sourceLocation->file == m_TracyGpuScope.file ||
+                 std::strcmp(sourceLocation->file ? sourceLocation->file : "", m_TracyGpuScope.file ? m_TracyGpuScope.file : "") == 0) &&
+                (sourceLocation->function == m_TracyGpuScope.function ||
+                 std::strcmp(sourceLocation->function ? sourceLocation->function : "", m_TracyGpuScope.function ? m_TracyGpuScope.function : "") == 0))
                 return sourceLocation.get();
         }
 
@@ -1647,6 +1891,10 @@ namespace nvrhi::metal3
     {
         if (!desc || !m_TracyGpuScope.active || !m_TracyGpuScope.context)
             return;
+#ifdef TRACY_ON_DEMAND
+        if (!tracy::GetProfiler().IsConnected())
+            return;
+#endif
 
         tracy::SourceLocationData* sourceLocation = getOrCreateTracySourceLocation();
         if (!sourceLocation)
@@ -1659,6 +1907,10 @@ namespace nvrhi::metal3
     {
         if (!desc || !m_TracyGpuScope.active || !m_TracyGpuScope.context)
             return;
+#ifdef TRACY_ON_DEMAND
+        if (!tracy::GetProfiler().IsConnected())
+            return;
+#endif
 
         tracy::SourceLocationData* sourceLocation = getOrCreateTracySourceLocation();
         if (!sourceLocation)
@@ -1675,11 +1927,21 @@ namespace nvrhi::metal3
             [m_RenderEncoder endEncoding];
             m_RenderEncoder = nil;
             m_RenderEncoderFramebuffer = nullptr;
+            m_RenderEncoderState.reset();
+            m_RenderEncoderUsedBindingSets.clear();
+            m_RenderEncoderBlitTexturesSyncedStages = 0;
         }
         if (m_ComputeEncoder)
         {
             [m_ComputeEncoder endEncoding];
             m_ComputeEncoder = nil;
+            m_ComputeEncoderUsedBindingSets.clear();
+            m_ComputeEncoderBlitTexturesSynced = false;
+        }
+        if (m_BlitEncoder)
+        {
+            [m_BlitEncoder endEncoding];
+            m_BlitEncoder = nil;
         }
 #if defined(NVRHI_METAL3_WITH_TRACY) && defined(TRACY_ENABLE)
         m_TracyEncoderScope.reset();
@@ -1689,68 +1951,253 @@ namespace nvrhi::metal3
     // crates a new command buffer, invalidates compute and graphics state, and the encoders
     void CommandList::open()
     {
-        m_ReferencedBindingSets.clear();
-        m_ReferencedNativeBuffers.clear();
-        m_ReferencedNativeResources.clear();
-        m_ArgumentTableCache.clear();
-        m_UploadManager.beginCommandBuffer();
-        m_ArgumentTableManager.beginCommandBuffer();
-        m_TransientIndirectResources.beginCommandBuffer();
-        m_ArgumentTableAllocationCount = 0;
-        m_ArgumentTablePageCountAtOpen = m_ArgumentTableManager.getChunkCount();
-        m_VolatileBufferAllocations.clear();
-        trackedCmdBuffer = [m_Context.commonQueue commandBuffer];
-        m_CurrentGraphicsStateValid = false;
-        m_CurrentComputeStateValid = false;
-        m_GeometryEmulationDrawStateValid = false;
-        m_GeometryEmulationVertexBuffers = nil;
-        m_GeometryEmulationVertexBuffersOffset = 0;
-        m_RenderEncoder = nil;
-        m_ComputeEncoder = nil;
-        m_RenderEncoderFramebuffer = nullptr;
-        m_ActiveTimerQuery = nullptr;
+        @autoreleasepool
+        {
+            if (m_Device)
+                static_cast<Device*>(m_Device)->flushPendingCommandBuffer();
+
+            m_ReferencedBindingSets.clear();
+            m_ReferencedBindingSetPtrs.clear();
+            m_ReferencedNativeBuffers.clear();
+            m_ReferencedNativeResources.clear();
+            m_TransientArgumentTableCache.clear();
+            m_PendingColorClears.clear();
+            m_PendingDepthClears.clear();
+            m_PendingIndirectDraws.clear();
+            m_PendingIndirectFramebuffer = nullptr;
+            m_BlitWrittenTextures.clear();
+            m_RenderEncoderUsedBindingSets.clear();
+            m_ComputeEncoderUsedBindingSets.clear();
+            m_RenderEncoderBlitTexturesSyncedStages = 0;
+            m_ComputeEncoderBlitTexturesSynced = false;
+            m_RenderEncoderState.reset();
+
+            m_UploadManager.beginCommandBuffer();
+            m_ArgumentTableManager.beginCommandBuffer();
+            m_PersistentArgumentTableCache.beginCommandBuffer();
+            m_TransientIndirectResources.beginCommandBuffer();
+            m_ArgumentTableAllocationCount = 0;
+            m_ArgumentTablePageCountAtOpen = m_ArgumentTableManager.getChunkCount();
+            m_VolatileBufferAllocations.clear();
+            m_PendingSubmitCommandBuffer = nil;
+            trackedCmdBuffer = [m_Context.commonQueue commandBuffer];
+            m_CurrentGraphicsStateValid = false;
+            m_GraphicsStateDirty = false;
+            m_CurrentComputeStateValid = false;
+            m_GeometryEmulationDrawStateValid = false;
+            m_GeometryEmulationVertexBuffers = nil;
+            m_GeometryEmulationVertexBuffersOffset = 0;
+            m_RenderEncoder = nil;
+            m_ComputeEncoder = nil;
+            m_BlitEncoder = nil;
+            m_RenderEncoderFramebuffer = nullptr;
+            m_ActiveTimerQuery = nullptr;
+        }
     }
-    // closing it commits the command buffer to queue, and invalidates the encoders, command buffers
+
+    // Finalizes recording and stages trackedCmdBuffer for Device::executeCommandLists().
     void CommandList::close()
     {
-        endEncoding();
-        m_UploadManager.submitCommandBuffer(trackedCmdBuffer);
-        m_ArgumentTableManager.submitCommandBuffer(trackedCmdBuffer);
-        if (indirectResourceStatsEnabled())
+        @autoreleasepool
         {
-            const TransientIndirectResourcePool::Stats stats = m_TransientIndirectResources.getActiveStats();
-            m_Context.info("[metal3] indirect resources: shared_pages=" +
-                std::to_string(stats.sharedPageCount) +
-                " private_pages=" + std::to_string(stats.privatePageCount) +
-                " shared_pages_created=" + std::to_string(stats.sharedPagesCreated) +
-                " private_pages_created=" + std::to_string(stats.privatePagesCreated) +
-                " bytes_reserved=" + std::to_string(stats.bytesReserved) +
-                " icbs_reused=" + std::to_string(stats.indirectCommandBuffersReused) +
-                " icbs_created=" + std::to_string(stats.indirectCommandBuffersCreated) +
-                " overflow_slot=" + std::to_string(stats.usedOverflowSlot ? 1 : 0));
+            flushPendingIndirectDraws();
+            flushPendingClears();
+            endEncoding();
+            m_UploadManager.submitCommandBuffer(trackedCmdBuffer);
+            m_ArgumentTableManager.submitCommandBuffer(trackedCmdBuffer);
+            m_PersistentArgumentTableCache.submitCommandBuffer(trackedCmdBuffer);
+            if (indirectResourceStatsEnabled())
+            {
+                const TransientIndirectResourcePool::Stats stats = m_TransientIndirectResources.getActiveStats();
+                m_Context.info("[metal3] indirect resources: shared_pages=" +
+                    std::to_string(stats.sharedPageCount) +
+                    " private_pages=" + std::to_string(stats.privatePageCount) +
+                    " shared_pages_created=" + std::to_string(stats.sharedPagesCreated) +
+                    " private_pages_created=" + std::to_string(stats.privatePagesCreated) +
+                    " bytes_reserved=" + std::to_string(stats.bytesReserved) +
+                    " icbs_reused=" + std::to_string(stats.indirectCommandBuffersReused) +
+                    " icbs_created=" + std::to_string(stats.indirectCommandBuffersCreated) +
+                    " overflow_slot=" + std::to_string(stats.usedOverflowSlot ? 1 : 0));
+            }
+            m_TransientIndirectResources.submitCommandBuffer(trackedCmdBuffer);
+            if (argumentTableStatsEnabled())
+            {
+                const size_t pageCount = m_ArgumentTableManager.getChunkCount();
+                m_Context.info("[metal3] argument-table frame: tables=" +
+                    std::to_string(m_ArgumentTableAllocationCount) +
+                    " pages=" + std::to_string(pageCount) +
+                    " new_pages=" + std::to_string(pageCount - m_ArgumentTablePageCountAtOpen) +
+                    " persistent_pages=" + std::to_string(m_PersistentArgumentTableCache.getPageCount()));
+            }
+            m_PendingSubmitCommandBuffer = trackedCmdBuffer;
+            trackedCmdBuffer = nil;
         }
-        m_TransientIndirectResources.submitCommandBuffer(trackedCmdBuffer);
-        if (argumentTableStatsEnabled())
-        {
-            const size_t pageCount = m_ArgumentTableManager.getChunkCount();
-            m_Context.info("[metal3] argument-table frame: tables=" +
-                std::to_string(m_ArgumentTableAllocationCount) +
-                " pages=" + std::to_string(pageCount) +
-                " new_pages=" + std::to_string(pageCount - m_ArgumentTablePageCountAtOpen));
-        }
-        [trackedCmdBuffer commit];
     }
 
     void CommandList::clearState()
     {
+        flushPendingIndirectDraws();
         m_CurrentGraphicsState = GraphicsState();
         m_CurrentComputeState = ComputeState();
         m_CurrentGraphicsStateValid = false;
+        m_GraphicsStateDirty = false;
         m_CurrentComputeStateValid = false;
         m_GeometryEmulationDrawStateValid = false;
         m_GeometryEmulationVertexBuffers = nil;
         m_GeometryEmulationVertexBuffersOffset = 0;
         endEncoding();
+    }
+
+    void CommandList::flushPendingClears()
+    {
+        if (m_PendingColorClears.empty() && m_PendingDepthClears.empty())
+            return;
+
+        @autoreleasepool
+        {
+            endEncoding();
+
+            for (const PendingColorClear& clear : m_PendingColorClears)
+            {
+                MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+                MTLRenderPassColorAttachmentDescriptor* attachment = rp.colorAttachments[0];
+                attachment.texture = clear.texture;
+                attachment.level = clear.mip;
+                attachment.slice = clear.slice;
+                attachment.loadAction = MTLLoadActionClear;
+                attachment.storeAction = MTLStoreActionStore;
+                attachment.clearColor = clear.color;
+
+                attachTimerQuery(rp);
+                id<MTLRenderCommandEncoder> encoder = [trackedCmdBuffer renderCommandEncoderWithDescriptor:rp];
+                if (encoder)
+                    [encoder endEncoding];
+            }
+            m_PendingColorClears.clear();
+
+            for (const PendingDepthClear& clear : m_PendingDepthClears)
+            {
+                MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+                rp.depthAttachment.texture = clear.texture;
+                rp.depthAttachment.level = clear.mip;
+                rp.depthAttachment.slice = clear.slice;
+                rp.depthAttachment.loadAction = MTLLoadActionClear;
+                rp.depthAttachment.storeAction = MTLStoreActionStore;
+                rp.depthAttachment.clearDepth = clear.depth;
+
+                attachTimerQuery(rp);
+                id<MTLRenderCommandEncoder> encoder = [trackedCmdBuffer renderCommandEncoderWithDescriptor:rp];
+                if (encoder)
+                    [encoder endEncoding];
+            }
+            m_PendingDepthClears.clear();
+        }
+    }
+
+    void CommandList::flushPendingClearsForTexture(id<MTLTexture> texture)
+    {
+        if (!texture || (m_PendingColorClears.empty() && m_PendingDepthClears.empty()))
+            return;
+
+        id<MTLTexture> parentTex = texture.parentTexture ?: texture;
+        bool matched = false;
+        for (const PendingColorClear& clear : m_PendingColorClears)
+        {
+            if (clear.texture == texture || clear.texture == parentTex)
+            {
+                matched = true;
+                break;
+            }
+        }
+        if (!matched)
+        {
+            for (const PendingDepthClear& clear : m_PendingDepthClears)
+            {
+                if (clear.texture == texture || clear.texture == parentTex)
+                {
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if (!matched)
+            return;
+
+        @autoreleasepool
+        {
+            endEncoding();
+            for (auto it = m_PendingColorClears.begin(); it != m_PendingColorClears.end(); )
+            {
+                if (it->texture == texture || it->texture == parentTex)
+                {
+                    MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+                    MTLRenderPassColorAttachmentDescriptor* attachment = rp.colorAttachments[0];
+                    attachment.texture = it->texture;
+                    attachment.level = it->mip;
+                    attachment.slice = it->slice;
+                    attachment.loadAction = MTLLoadActionClear;
+                    attachment.storeAction = MTLStoreActionStore;
+                    attachment.clearColor = it->color;
+
+                    attachTimerQuery(rp);
+                    id<MTLRenderCommandEncoder> encoder = [trackedCmdBuffer renderCommandEncoderWithDescriptor:rp];
+                    if (encoder)
+                        [encoder endEncoding];
+                    it = m_PendingColorClears.erase(it);
+                }
+                else
+                {
+                    ++it;
+                }
+            }
+
+            for (auto it = m_PendingDepthClears.begin(); it != m_PendingDepthClears.end(); )
+            {
+                if (it->texture == texture || it->texture == parentTex)
+                {
+                    MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+                    rp.depthAttachment.texture = it->texture;
+                    rp.depthAttachment.level = it->mip;
+                    rp.depthAttachment.slice = it->slice;
+                    rp.depthAttachment.loadAction = MTLLoadActionClear;
+                    rp.depthAttachment.storeAction = MTLStoreActionStore;
+                    rp.depthAttachment.clearDepth = it->depth;
+
+                    attachTimerQuery(rp);
+                    id<MTLRenderCommandEncoder> encoder = [trackedCmdBuffer renderCommandEncoderWithDescriptor:rp];
+                    if (encoder)
+                        [encoder endEncoding];
+                    it = m_PendingDepthClears.erase(it);
+                }
+                else
+                {
+                    ++it;
+                }
+            }
+        }
+    }
+
+    void CommandList::flushPendingClearsForComputeBindings(const BindingSetVector& bindingSets)
+    {
+        if (m_PendingColorClears.empty() && m_PendingDepthClears.empty())
+            return;
+
+        for (IBindingSet* bs : bindingSets)
+        {
+            auto* set = static_cast<BindingSet*>(bs);
+            if (!set)
+                continue;
+            for (id<MTLResource> res : set->uniqueHazardTrackedReadResources)
+            {
+                if ([res conformsToProtocol:@protocol(MTLTexture)])
+                    flushPendingClearsForTexture((id<MTLTexture>)res);
+            }
+            for (id<MTLResource> res : set->uniqueReadWriteResources)
+            {
+                if ([res conformsToProtocol:@protocol(MTLTexture)])
+                    flushPendingClearsForTexture((id<MTLTexture>)res);
+            }
+        }
     }
 
     void CommandList::clearTextureFloat(ITexture* t, TextureSubresourceSet subresources, const Color& clearColor)
@@ -1769,6 +2216,46 @@ namespace nvrhi::metal3
         if (resolved.numMipLevels == 0 || resolved.numArraySlices == 0)
             return;
 
+        flushPendingIndirectDraws();
+        endEncoding();
+
+        const MTLClearColor mtlColor = MTLClearColorMake(clearColor.r, clearColor.g, clearColor.b, clearColor.a);
+        for (MipLevel mip = resolved.baseMipLevel;
+             mip < resolved.baseMipLevel + resolved.numMipLevels;
+             ++mip)
+        {
+            for (ArraySlice slice = resolved.baseArraySlice;
+                 slice < resolved.baseArraySlice + resolved.numArraySlices;
+                 ++slice)
+            {
+                bool updated = false;
+                for (PendingColorClear& pending : m_PendingColorClears)
+                {
+                    if (pending.texture == texture->texture && pending.mip == mip && pending.slice == slice)
+                    {
+                        pending.color = mtlColor;
+                        updated = true;
+                        break;
+                    }
+                }
+                if (!updated)
+                    m_PendingColorClears.push_back(PendingColorClear{ texture->texture, mip, slice, mtlColor });
+            }
+        }
+    }
+    
+    void CommandList::clearDepthStencilTexture(ITexture* t, TextureSubresourceSet subresources, bool clearDepth, float depth, bool clearStencil, uint8_t stencil)
+    {
+        (void)clearStencil; (void)stencil;
+        auto* texture = static_cast<Texture*>(t);
+        if (!texture || !texture->texture || !clearDepth)
+            return;
+
+        const TextureSubresourceSet resolved = subresources.resolve(texture->desc, false);
+        if (resolved.numMipLevels == 0 || resolved.numArraySlices == 0)
+            return;
+
+        flushPendingIndirectDraws();
         endEncoding();
 
         for (MipLevel mip = resolved.baseMipLevel;
@@ -1779,43 +2266,20 @@ namespace nvrhi::metal3
                  slice < resolved.baseArraySlice + resolved.numArraySlices;
                  ++slice)
             {
-                MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
-                MTLRenderPassColorAttachmentDescriptor* attachment = rp.colorAttachments[0];
-                attachment.texture = texture->texture;
-                attachment.level = mip;
-                attachment.slice = slice;
-                attachment.loadAction = MTLLoadActionClear;
-                attachment.storeAction = MTLStoreActionStore;
-                attachment.clearColor = MTLClearColorMake(clearColor.r, clearColor.g, clearColor.b, clearColor.a);
-
-                attachTimerQuery(rp);
-                id<MTLRenderCommandEncoder> encoder = [trackedCmdBuffer renderCommandEncoderWithDescriptor:rp];
-                if (!encoder)
+                bool updated = false;
+                for (PendingDepthClear& pending : m_PendingDepthClears)
                 {
-                    m_Context.error("[nvrhi] Failed to create Metal render encoder for clearTextureFloat.");
-                    return;
+                    if (pending.texture == texture->texture && pending.mip == mip && pending.slice == slice)
+                    {
+                        pending.depth = double(depth);
+                        updated = true;
+                        break;
+                    }
                 }
-                [encoder endEncoding];
+                if (!updated)
+                    m_PendingDepthClears.push_back(PendingDepthClear{ texture->texture, mip, slice, double(depth) });
             }
         }
-    }
-    
-    void CommandList::clearDepthStencilTexture(ITexture* t, TextureSubresourceSet subresources, bool clearDepth, float depth, bool clearStencil, uint8_t stencil)
-    {
-        (void)subresources; (void)clearStencil; (void)stencil;
-        auto* texture = static_cast<Texture*>(t);
-        if (!texture || !texture->texture || !clearDepth)
-            return;
-
-        MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
-        rp.depthAttachment.texture = texture->texture;
-        rp.depthAttachment.loadAction = MTLLoadActionClear;
-        rp.depthAttachment.storeAction = MTLStoreActionStore;
-        rp.depthAttachment.clearDepth = depth;
-        endEncoding();
-        attachTimerQuery(rp);
-        id<MTLRenderCommandEncoder> encoder = [trackedCmdBuffer renderCommandEncoderWithDescriptor:rp];
-        [encoder endEncoding];
     }
 
     void CommandList::clearTextureUInt(ITexture* t, TextureSubresourceSet subresources, uint32_t clearColor)
@@ -1856,8 +2320,11 @@ namespace nvrhi::metal3
         if (copySize.width == 0 || copySize.height == 0 || copySize.depth == 0)
             return;
 
-        endEncoding();
-        id<MTLBlitCommandEncoder> blit = createBlitEncoder();
+        flushPendingIndirectDraws();
+        flushPendingClearsForTexture(s->texture);
+        flushPendingClearsForTexture(d->texture);
+
+        id<MTLBlitCommandEncoder> blit = getOrCreateBlitEncoder();
         [blit copyFromTexture:s->texture
                   sourceSlice:ss.arraySlice
                   sourceLevel:ss.mipLevel
@@ -1867,7 +2334,14 @@ namespace nvrhi::metal3
              destinationSlice:ds.arraySlice
              destinationLevel:ds.mipLevel
             destinationOrigin:MTLOriginMake(ds.x, ds.y, ds.z)];
-        [blit endEncoding];
+
+        if (d->ownsTexture && !d->desc.isRenderTarget && !d->desc.isUAV)
+        {
+            if (std::find(m_BlitWrittenTextures.begin(), m_BlitWrittenTextures.end(), (id<MTLResource>)d->texture) == m_BlitWrittenTextures.end())
+                m_BlitWrittenTextures.push_back(d->texture);
+            m_RenderEncoderBlitTexturesSyncedStages = 0;
+            m_ComputeEncoderBlitTexturesSynced = false;
+        }
     }
 
     /*
@@ -1929,14 +2403,20 @@ namespace nvrhi::metal3
         {
             uint8_t* destImage = destBytes + naturalBytesPerImage * z;
             const uint8_t* srcImage = srcBytes + depthPitch * z;
-            for (uint32_t row = 0; row < blockRows; ++row)
+            if (rowPitch == naturalRowPitch)
             {
-                memcpy(destImage + naturalRowPitch * row, srcImage + rowPitch * row, naturalRowPitch);
+                memcpy(destImage, srcImage, naturalBytesPerImage);
+            }
+            else
+            {
+                for (uint32_t row = 0; row < blockRows; ++row)
+                    memcpy(destImage + naturalRowPitch * row, srcImage + rowPitch * row, naturalRowPitch);
             }
         }
 
-        endEncoding();
-        id<MTLBlitCommandEncoder> blit = createBlitEncoder();
+        flushPendingIndirectDraws();
+        flushPendingClearsForTexture(texture->texture);
+        id<MTLBlitCommandEncoder> blit = getOrCreateBlitEncoder();
         [blit copyFromBuffer:upload.buffer
                  sourceOffset:upload.offset
             sourceBytesPerRow:naturalRowPitch
@@ -1946,7 +2426,14 @@ namespace nvrhi::metal3
              destinationSlice:arraySlice
              destinationLevel:mipLevel
             destinationOrigin:MTLOriginMake(0, 0, 0)];
-        [blit endEncoding];
+
+        if (texture->ownsTexture && !desc.isRenderTarget && !desc.isUAV)
+        {
+            if (std::find(m_BlitWrittenTextures.begin(), m_BlitWrittenTextures.end(), (id<MTLResource>)texture->texture) == m_BlitWrittenTextures.end())
+                m_BlitWrittenTextures.push_back(texture->texture);
+            m_RenderEncoderBlitTexturesSyncedStages = 0;
+            m_ComputeEncoderBlitTexturesSynced = false;
+        }
     }
 
     void CommandList::resolveTexture(ITexture* dest, const TextureSubresourceSet& dstSubresources, ITexture* src, const TextureSubresourceSet& srcSubresources)
@@ -1971,32 +2458,36 @@ namespace nvrhi::metal3
         if (dstSR.numArraySlices != srcSR.numArraySlices || dstSR.numMipLevels != srcSR.numMipLevels)
             return;
 
+        flushPendingIndirectDraws();
+        flushPendingClearsForTexture(s->texture);
+        flushPendingClearsForTexture(d->texture);
         endEncoding();
 
-        for (ArraySlice arrayIndex = 0; arrayIndex < dstSR.numArraySlices; ++arrayIndex)
+        @autoreleasepool
         {
-            for (MipLevel mipLevel = 0; mipLevel < dstSR.numMipLevels; ++mipLevel)
+            for (ArraySlice arrayIndex = 0; arrayIndex < dstSR.numArraySlices; ++arrayIndex)
             {
-                // Metal does not expose MSAA resolve as a blit operation. The
-                // source MSAA texture is attached for loading, and the resolved
-                // single-sample texture is written by the resolve store action.
-                MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
-                MTLRenderPassColorAttachmentDescriptor* colorAttachment = rp.colorAttachments[0];
-                colorAttachment.texture = s->texture;
-                colorAttachment.level = mipLevel + srcSR.baseMipLevel;
-                colorAttachment.slice = arrayIndex + srcSR.baseArraySlice;
-                colorAttachment.loadAction = MTLLoadActionLoad;
-                colorAttachment.storeAction = MTLStoreActionMultisampleResolve;
-                colorAttachment.resolveTexture = d->texture;
-                colorAttachment.resolveLevel = mipLevel + dstSR.baseMipLevel;
-                colorAttachment.resolveSlice = arrayIndex + dstSR.baseArraySlice;
+                for (MipLevel mipLevel = 0; mipLevel < dstSR.numMipLevels; ++mipLevel)
+                {
+                    MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+                    MTLRenderPassColorAttachmentDescriptor* colorAttachment = rp.colorAttachments[0];
+                    colorAttachment.texture = s->texture;
+                    colorAttachment.level = mipLevel + srcSR.baseMipLevel;
+                    colorAttachment.slice = arrayIndex + srcSR.baseArraySlice;
+                    colorAttachment.loadAction = MTLLoadActionLoad;
+                    colorAttachment.storeAction = MTLStoreActionMultisampleResolve;
+                    colorAttachment.resolveTexture = d->texture;
+                    colorAttachment.resolveLevel = mipLevel + dstSR.baseMipLevel;
+                    colorAttachment.resolveSlice = arrayIndex + dstSR.baseArraySlice;
 
-                attachTimerQuery(rp);
-                id<MTLRenderCommandEncoder> encoder = [trackedCmdBuffer renderCommandEncoderWithDescriptor:rp];
-                [encoder endEncoding];
+                    attachTimerQuery(rp);
+                    id<MTLRenderCommandEncoder> encoder = [trackedCmdBuffer renderCommandEncoderWithDescriptor:rp];
+                    [encoder endEncoding];
+                }
             }
         }
     }
+
     void CommandList::writeBuffer(IBuffer* b, const void* data, size_t dataSize, uint64_t destOffsetBytes)
     {
         auto* buffer = static_cast<Buffer*>(b);
@@ -2005,6 +2496,8 @@ namespace nvrhi::metal3
 
         if (destOffsetBytes > buffer->desc.byteSize || dataSize > buffer->desc.byteSize - destOffsetBytes)
             return;
+
+        flushPendingIndirectDraws();
 
         // if isVolatile, write into the CPU-GPU shared mem directly and return
         if (buffer->desc.isVolatile)
@@ -2031,14 +2524,12 @@ namespace nvrhi::metal3
 
         memcpy(upload.cpuAddress, data, dataSize);
 
-        endEncoding();
-        id<MTLBlitCommandEncoder> blit = createBlitEncoder();
+        id<MTLBlitCommandEncoder> blit = getOrCreateBlitEncoder();
         [blit copyFromBuffer:upload.buffer
                 sourceOffset:upload.offset
                     toBuffer:buffer->buffer
            destinationOffset:NSUInteger(destOffsetBytes)
                         size:NSUInteger(dataSize)];
-        [blit endEncoding];
     }
 
     void CommandList::clearBufferUInt(IBuffer* b, uint32_t clearValue)
@@ -2051,19 +2542,14 @@ namespace nvrhi::metal3
         if (clearSize == 0)
             return;
 
+        flushPendingIndirectDraws();
+
         if (clearValue == 0)
         {
-            // This clear must be ordered with later GPU work. CPU writes into a
-            // shared buffer can race already-encoded dispatches, which lets GPU
-            // append counters accumulate across culling passes. A blit fill is
-            // recorded in the command buffer, so Metal executes it before the
-            // following compute encoder.
-            endEncoding();
-            id<MTLBlitCommandEncoder> blit = createBlitEncoder();
+            id<MTLBlitCommandEncoder> blit = getOrCreateBlitEncoder();
             [blit fillBuffer:buffer->buffer
                        range:NSMakeRange(0, NSUInteger(buffer->desc.byteSize))
                        value:0];
-            [blit endEncoding];
             return;
         }
         // repeatable pattern does the same style blit
@@ -2071,12 +2557,10 @@ namespace nvrhi::metal3
         const bool isRepeatedBytePattern = clearValue == uint32_t(bytePattern) * 0x01010101u;
         if (isRepeatedBytePattern)
         {
-            endEncoding();
-            id<MTLBlitCommandEncoder> blit = createBlitEncoder();
+            id<MTLBlitCommandEncoder> blit = getOrCreateBlitEncoder();
             [blit fillBuffer:buffer->buffer
                        range:NSMakeRange(0, NSUInteger(clearSize))
                        value:bytePattern];
-            [blit endEncoding];
             return;
         }
 
@@ -2094,14 +2578,12 @@ namespace nvrhi::metal3
         for (size_t i = 0; i < wordCount; ++i)
             words[i] = clearValue;
 
-        endEncoding();
-        id<MTLBlitCommandEncoder> blit = createBlitEncoder();
+        id<MTLBlitCommandEncoder> blit = getOrCreateBlitEncoder();
         [blit copyFromBuffer:upload.buffer
                 sourceOffset:upload.offset
                     toBuffer:buffer->buffer
            destinationOffset:0
                         size:NSUInteger(uploadSize)];
-        [blit endEncoding];
     }
 
     void CommandList::copyBuffer(IBuffer* dest, uint64_t destOffsetBytes, IBuffer* src, uint64_t srcOffsetBytes, uint64_t dataSizeBytes)
@@ -2120,31 +2602,43 @@ namespace nvrhi::metal3
         if (destOffsetBytes > d->desc.byteSize || dataSizeBytes > d->desc.byteSize - destOffsetBytes)
             return;
 
-        endEncoding();
-        id<MTLBlitCommandEncoder> blit = createBlitEncoder();
+        flushPendingIndirectDraws();
+
+        id<MTLBlitCommandEncoder> blit = getOrCreateBlitEncoder();
         [blit copyFromBuffer:s->buffer
                 sourceOffset:NSUInteger(srcOffsetBytes)
                     toBuffer:d->buffer
            destinationOffset:NSUInteger(destOffsetBytes)
                         size:NSUInteger(dataSizeBytes)];
-        [blit endEncoding];
     }
 
     void CommandList::setGraphicsState(const GraphicsState& state)
     {
+        // Defer opening/reconfiguring m_RenderEncoder until an actual draw* call.
+        // This avoids empty render passes and double state application before
+        // drawIndexedIndirectCount() compute ICB fills.
         m_CurrentGraphicsState = state;
         m_CurrentGraphicsStateValid = true;
-        id<MTLRenderCommandEncoder> encoder = getOrCreateRenderEncoder();
-        auto* pipeline = static_cast<GraphicsPipeline*>(state.pipeline);
-        if (!encoder || !pipeline)
-        {
-            if (traceMetalRuntime())
-                m_Context.warning("[metal3-trace] setGraphicsState skipped: encoder=" +
-                    std::string(encoder ? "yes" : "no") + " pipeline=" + (pipeline ? "yes" : "no"));
-            return;
-        }
+        m_GraphicsStateDirty = true;
+    }
 
-        applyGraphicsStateToEncoder(encoder, state);
+    id<MTLRenderCommandEncoder> CommandList::ensureRenderEncoderAndApplyState()
+    {
+        flushPendingIndirectDraws();
+        if (!m_CurrentGraphicsStateValid)
+            return nil;
+
+        id<MTLRenderCommandEncoder> encoder = getOrCreateRenderEncoder();
+        auto* pipeline = static_cast<GraphicsPipeline*>(m_CurrentGraphicsState.pipeline);
+        if (!encoder || !pipeline)
+            return nil;
+
+        if (m_GraphicsStateDirty || !m_RenderEncoderState.valid)
+        {
+            applyGraphicsStateToEncoder(encoder, m_CurrentGraphicsState);
+            m_GraphicsStateDirty = false;
+        }
+        return encoder;
     }
 
     id<MTLRenderCommandEncoder> CommandList::getOrCreateRenderEncoder()
@@ -2165,55 +2659,122 @@ namespace nvrhi::metal3
             return nil;
         }
 
-        MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
-        for (NSUInteger index = 0; index < framebuffer->desc.colorAttachments.size(); ++index)
+        @autoreleasepool
         {
-            const auto& attachment = framebuffer->desc.colorAttachments[index];
-            auto* texture = static_cast<Texture*>(framebuffer->desc.colorAttachments[index].texture);
-            rp.colorAttachments[index].texture = texture ? texture->texture : nil;
-            rp.colorAttachments[index].level = attachment.subresources.baseMipLevel;
-            rp.colorAttachments[index].slice = attachment.subresources.baseArraySlice;
-            rp.colorAttachments[index].loadAction = MTLLoadActionLoad;
-            rp.colorAttachments[index].storeAction = MTLStoreActionStore;
-        }
-        if (framebuffer->desc.depthAttachment.texture)
-        {
-            const auto& attachment = framebuffer->desc.depthAttachment;
-            auto* depth = static_cast<Texture*>(framebuffer->desc.depthAttachment.texture);
-            rp.depthAttachment.texture = depth ? depth->texture : nil;
-            rp.depthAttachment.level = attachment.subresources.baseMipLevel;
-            rp.depthAttachment.slice = attachment.subresources.baseArraySlice;
-            rp.depthAttachment.loadAction = MTLLoadActionLoad;
-            rp.depthAttachment.storeAction = MTLStoreActionStore;
-        }
-        attachTimerQuery(rp);
+            MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+            for (NSUInteger index = 0; index < framebuffer->desc.colorAttachments.size(); ++index)
+            {
+                const auto& attachment = framebuffer->desc.colorAttachments[index];
+                auto* texture = static_cast<Texture*>(framebuffer->desc.colorAttachments[index].texture);
+                id<MTLTexture> nativeTex = texture ? texture->texture : nil;
+                const MipLevel mip = attachment.subresources.baseMipLevel;
+                const ArraySlice slice = attachment.subresources.baseArraySlice;
+                rp.colorAttachments[index].texture = nativeTex;
+                rp.colorAttachments[index].level = mip;
+                rp.colorAttachments[index].slice = slice;
+                rp.colorAttachments[index].loadAction = MTLLoadActionLoad;
+                rp.colorAttachments[index].storeAction = MTLStoreActionStore;
+
+                if (nativeTex && !m_PendingColorClears.empty())
+                {
+                    for (auto it = m_PendingColorClears.begin(); it != m_PendingColorClears.end(); ++it)
+                    {
+                        if (it->texture == nativeTex && it->mip == mip && it->slice == slice)
+                        {
+                            rp.colorAttachments[index].loadAction = MTLLoadActionClear;
+                            rp.colorAttachments[index].clearColor = it->color;
+                            m_PendingColorClears.erase(it);
+                            break;
+                        }
+                    }
+                }
+            }
+            if (framebuffer->desc.depthAttachment.texture)
+            {
+                const auto& attachment = framebuffer->desc.depthAttachment;
+                auto* depth = static_cast<Texture*>(framebuffer->desc.depthAttachment.texture);
+                id<MTLTexture> nativeDepth = depth ? depth->texture : nil;
+                const MipLevel mip = attachment.subresources.baseMipLevel;
+                const ArraySlice slice = attachment.subresources.baseArraySlice;
+                rp.depthAttachment.texture = nativeDepth;
+                rp.depthAttachment.level = mip;
+                rp.depthAttachment.slice = slice;
+                rp.depthAttachment.loadAction = MTLLoadActionLoad;
+                rp.depthAttachment.storeAction = MTLStoreActionStore;
+
+                if (nativeDepth && !m_PendingDepthClears.empty())
+                {
+                    for (auto it = m_PendingDepthClears.begin(); it != m_PendingDepthClears.end(); ++it)
+                    {
+                        if (it->texture == nativeDepth && it->mip == mip && it->slice == slice)
+                        {
+                            rp.depthAttachment.loadAction = MTLLoadActionClear;
+                            rp.depthAttachment.clearDepth = it->depth;
+                            m_PendingDepthClears.erase(it);
+                            break;
+                        }
+                    }
+                }
+            }
+            attachTimerQuery(rp);
 #if defined(NVRHI_METAL3_WITH_TRACY) && defined(TRACY_ENABLE)
-        beginTracyRenderEncoderZone(rp);
+            beginTracyRenderEncoderZone(rp);
 #endif
 
-        m_RenderEncoder = [trackedCmdBuffer renderCommandEncoderWithDescriptor:rp];
-        m_RenderEncoderFramebuffer = framebuffer;
-        if (!m_RenderEncoder)
-        {
-            m_RenderEncoderFramebuffer = nullptr;
-            m_Context.error("[metal3-trace] failed to create render command encoder");
+            m_RenderEncoder = [trackedCmdBuffer renderCommandEncoderWithDescriptor:rp];
+            m_RenderEncoderFramebuffer = framebuffer;
+            m_RenderEncoderState.reset();
+            m_RenderEncoderUsedBindingSets.clear();
+            m_RenderEncoderBlitTexturesSyncedStages = 0;
+            if (!m_RenderEncoder)
+            {
+                m_RenderEncoderFramebuffer = nullptr;
+                m_Context.error("[metal3-trace] failed to create render command encoder");
+            }
         }
         return m_RenderEncoder;
     }
+
     id<MTLComputeCommandEncoder> CommandList::getOrCreateComputeEncoder()
     {
         if (m_ComputeEncoder)
             return m_ComputeEncoder;
         endEncoding();
-        MTLComputePassDescriptor* cp = [MTLComputePassDescriptor computePassDescriptor];
-        attachTimerQuery(cp);
+        @autoreleasepool
+        {
+            MTLComputePassDescriptor* cp = [MTLComputePassDescriptor computePassDescriptor];
+            attachTimerQuery(cp);
 #if defined(NVRHI_METAL3_WITH_TRACY) && defined(TRACY_ENABLE)
-        beginTracyComputeEncoderZone(cp);
+            beginTracyComputeEncoderZone(cp);
 #endif
-        m_ComputeEncoder = [trackedCmdBuffer computeCommandEncoderWithDescriptor:cp];
-        if (!m_ComputeEncoder)
-            m_Context.error("[metal3-trace] failed to create compute command encoder");
+            m_ComputeEncoder = [trackedCmdBuffer computeCommandEncoderWithDescriptor:cp];
+            m_ComputeEncoderUsedBindingSets.clear();
+            m_ComputeEncoderBlitTexturesSynced = false;
+            if (!m_ComputeEncoder)
+                m_Context.error("[metal3-trace] failed to create compute command encoder");
+        }
         return m_ComputeEncoder;
+    }
+
+    id<MTLBlitCommandEncoder> CommandList::getOrCreateBlitEncoder()
+    {
+        if (m_BlitEncoder)
+            return m_BlitEncoder;
+        endEncoding();
+        @autoreleasepool
+        {
+            if (!m_ActiveTimerQuery)
+            {
+                m_BlitEncoder = [trackedCmdBuffer blitCommandEncoder];
+            }
+            else
+            {
+                MTLBlitPassDescriptor* desc = [MTLBlitPassDescriptor blitPassDescriptor];
+                attachTimerQuery(desc);
+                m_BlitEncoder = [trackedCmdBuffer blitCommandEncoderWithDescriptor:desc];
+            }
+        }
+        return m_BlitEncoder;
     }
 
     void CommandList::attachTimerQuery(MTLRenderPassDescriptor* desc)
@@ -2260,29 +2821,9 @@ namespace nvrhi::metal3
         timer->attached = true;
     }
 
-    id<MTLComputeCommandEncoder> CommandList::createComputeEncoder()
-    {
-        if (!m_ActiveTimerQuery)
-            return [trackedCmdBuffer computeCommandEncoder];
-        MTLComputePassDescriptor* desc = [MTLComputePassDescriptor computePassDescriptor];
-        attachTimerQuery(desc);
-        return [trackedCmdBuffer computeCommandEncoderWithDescriptor:desc];
-    }
-
-    id<MTLBlitCommandEncoder> CommandList::createBlitEncoder()
-    {
-        if (!m_ActiveTimerQuery)
-            return [trackedCmdBuffer blitCommandEncoder];
-        MTLBlitPassDescriptor* desc = [MTLBlitPassDescriptor blitPassDescriptor];
-        attachTimerQuery(desc);
-        return [trackedCmdBuffer blitCommandEncoderWithDescriptor:desc];
-    }
-    
     void CommandList::draw(const DrawArguments& args)
     {
-        if (!m_CurrentGraphicsStateValid)
-            return;
-        id<MTLRenderCommandEncoder> encoder = getOrCreateRenderEncoder();
+        id<MTLRenderCommandEncoder> encoder = ensureRenderEncoderAndApplyState();
         auto* pipeline = static_cast<GraphicsPipeline*>(m_CurrentGraphicsState.pipeline);
         if (!encoder || !pipeline)
         {
@@ -2319,9 +2860,7 @@ namespace nvrhi::metal3
 
     void CommandList::drawIndexed(const DrawArguments& args)
     {
-        if (!m_CurrentGraphicsStateValid)
-            return;
-        id<MTLRenderCommandEncoder> encoder = getOrCreateRenderEncoder();
+        id<MTLRenderCommandEncoder> encoder = ensureRenderEncoderAndApplyState();
         auto* pipeline = static_cast<GraphicsPipeline*>(m_CurrentGraphicsState.pipeline);
         auto* indexBuffer = static_cast<Buffer*>(m_CurrentGraphicsState.indexBuffer.buffer);
         if (!encoder || !pipeline || !indexBuffer)
@@ -2383,36 +2922,29 @@ namespace nvrhi::metal3
                 m_Context.warning("[metal3-trace] drawIndirect skipped: graphics state invalid");
             return;
         }
-        id<MTLRenderCommandEncoder> encoder = getOrCreateRenderEncoder();
         auto* pipeline = static_cast<GraphicsPipeline*>(m_CurrentGraphicsState.pipeline);
         auto* indirectParams = static_cast<Buffer*>(m_CurrentGraphicsState.indirectParams);
-        if (!encoder || !pipeline || !indirectParams || !indirectParams->buffer)
+        if (!pipeline || !indirectParams || !indirectParams->buffer)
         {
             if (traceMetalRuntime())
-                m_Context.warning("[metal3-trace] drawIndirect skipped: encoder=" +
-                    std::string(encoder ? "yes" : "no") + " pipeline=" + (pipeline ? "yes" : "no") +
+                m_Context.warning("[metal3-trace] drawIndirect skipped: pipeline=" + std::string(pipeline ? "yes" : "no") +
                     " indirect='" + (indirectParams ? indirectParams->desc.debugName : std::string("<null>")) + "'");
             return;
         }
 
-        // uncomment for debugging
-        // static int drawIndirectLogCount = 0;
-        // if (traceMetalRuntime() && drawIndirectLogCount++ < 64)
-        //     m_Context.info("[metal3-trace] drawIndirect count=" + std::to_string(drawCount) +
-        //         " offset=" + std::to_string(offsetBytes) + " args='" + indirectParams->desc.debugName + "'");
-
         if (pipeline->usesGeometryEmulation)
         {
+            flushPendingIndirectDraws();
             drawIndirectGeometryEmulation(offsetBytes, drawCount);
             return;
         }
 
+        id<MTLRenderCommandEncoder> encoder = ensureRenderEncoderAndApplyState();
+        if (!encoder)
+            return;
+
         for (uint32_t drawIndex = 0; drawIndex < drawCount; ++drawIndex)
         {
-            // Metal Shader Converter vertex shaders read draw parameters from
-            // the IR runtime bind points. Use the runtime wrapper for indirect
-            // draws too; raw Metal draws do not populate those translated
-            // D3D-style draw parameter bindings.
             IRRuntimeDrawPrimitives(encoder, pipeline->primitiveType, indirectParams->buffer, offsetBytes);
             offsetBytes += sizeof(DrawIndirectArguments);
         }
@@ -2422,12 +2954,6 @@ namespace nvrhi::metal3
     {
         if (drawCount == 0)
             return;
-        if (!m_GeometryEmulationDrawStateValid)
-        {
-            if (traceMetalRuntime())
-                m_Context.warning("[metal3-trace] drawIndirect skipped: geometry-emulation state was not fully bound");
-            return;
-        }
 
         auto* pipeline = static_cast<GraphicsPipeline*>(m_CurrentGraphicsState.pipeline);
         auto* indirectParams = static_cast<Buffer*>(m_CurrentGraphicsState.indirectParams);
@@ -2499,7 +3025,7 @@ namespace nvrhi::metal3
             // Leave the render pass, run the compute expansion, then restore the
             // geometry-emulation graphics state before issuing mesh indirect draws.
             endEncoding();
-            id<MTLComputeCommandEncoder> compute = createComputeEncoder();
+            id<MTLComputeCommandEncoder> compute = getOrCreateComputeEncoder();
             [compute setComputePipelineState:fillState.pipeline];
             [compute setBuffer:indirectParams->buffer offset:0 atIndex:0];
             [compute setBuffer:drawInfoAllocation.buffer offset:drawInfoAllocation.offset atIndex:1];
@@ -2515,13 +3041,14 @@ namespace nvrhi::metal3
             const NSUInteger groups = (NSUInteger(drawCount) + threads - 1) / threads;
             [compute dispatchThreadgroups:MTLSizeMake(groups, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
-            [compute endEncoding];
+            endEncoding();
 
             id<MTLRenderCommandEncoder> renderEncoder = getOrCreateRenderEncoder();
             if (!renderEncoder)
                 return;
 
             applyGraphicsStateToEncoder(renderEncoder, m_CurrentGraphicsState);
+            m_GraphicsStateDirty = false;
             if (!m_GeometryEmulationDrawStateValid)
             {
                 if (traceMetalRuntime())
@@ -2598,15 +3125,13 @@ namespace nvrhi::metal3
                 m_Context.warning("[metal3-trace] drawIndexedIndirect skipped: graphics state invalid");
             return;
         }
-        id<MTLRenderCommandEncoder> encoder = getOrCreateRenderEncoder();
         auto* pipeline = static_cast<GraphicsPipeline*>(m_CurrentGraphicsState.pipeline);
         auto* indexBuffer = static_cast<Buffer*>(m_CurrentGraphicsState.indexBuffer.buffer);
         auto* indirectParams = static_cast<Buffer*>(m_CurrentGraphicsState.indirectParams);
-        if (!encoder || !pipeline || !indexBuffer || !indexBuffer->buffer || !indirectParams || !indirectParams->buffer)
+        if (!pipeline || !indexBuffer || !indexBuffer->buffer || !indirectParams || !indirectParams->buffer)
         {
             if (traceMetalRuntime())
-                m_Context.warning("[metal3-trace] drawIndexedIndirect skipped: encoder=" +
-                    std::string(encoder ? "yes" : "no") + " pipeline=" + (pipeline ? "yes" : "no") +
+                m_Context.warning("[metal3-trace] drawIndexedIndirect skipped: pipeline=" + std::string(pipeline ? "yes" : "no") +
                     " index='" + (indexBuffer ? indexBuffer->desc.debugName : std::string("<null>")) +
                     "' indirect='" + (indirectParams ? indirectParams->desc.debugName : std::string("<null>")) + "'");
             return;
@@ -2627,9 +3152,14 @@ namespace nvrhi::metal3
 
         if (pipeline->usesGeometryEmulation)
         {
+            flushPendingIndirectDraws();
             drawIndexedIndirectGeometryEmulation(offsetBytes, drawCount);
             return;
         }
+
+        id<MTLRenderCommandEncoder> encoder = ensureRenderEncoderAndApplyState();
+        if (!encoder)
+            return;
 
         for (uint32_t drawIndex = 0; drawIndex < drawCount; ++drawIndex)
         {
@@ -2651,12 +3181,6 @@ namespace nvrhi::metal3
     {
         if (drawCount == 0)
             return;
-        if (!m_GeometryEmulationDrawStateValid)
-        {
-            if (traceMetalRuntime())
-                m_Context.warning("[metal3-trace] drawIndexedIndirect skipped: geometry-emulation state was not fully bound");
-            return;
-        }
 
         auto* pipeline = static_cast<GraphicsPipeline*>(m_CurrentGraphicsState.pipeline);
         auto* indexBuffer = static_cast<Buffer*>(m_CurrentGraphicsState.indexBuffer.buffer);
@@ -2693,10 +3217,6 @@ namespace nvrhi::metal3
             const NSUInteger drawParamsSize = drawParamsStride * NSUInteger(drawCount);
             const NSUInteger meshArgsSize = meshArgsStride * NSUInteger(drawCount);
 
-            // Indexed geometry emulation uses the same helper expansion as
-            // drawIndirect, plus index-buffer metadata for mesh-stage index fetch.
-            // These are distinct slices for this call. They share native pages
-            // with other calls only at non-overlapping offsets.
             const TransientBufferAllocation drawInfoAllocation = m_TransientIndirectResources.allocatePrivate(drawInfoSize);
             const TransientBufferAllocation drawParams = m_TransientIndirectResources.allocatePrivate(drawParamsSize);
             const TransientBufferAllocation meshIndirectArgs = m_TransientIndirectResources.allocatePrivate(meshArgsSize);
@@ -2710,8 +3230,6 @@ namespace nvrhi::metal3
             }
 
             auto* params = static_cast<GeometryIndirectParams*>(paramsAllocation.cpuAddress);
-            // The helper reads DrawIndexedIndirectArguments from indirectParams
-            // and patches startIndex with the bound NVRHI index-buffer offset.
             params->drawCount = drawCount;
             params->paramOffsetBytes = offsetBytes;
             params->primitiveType = uint32_t(convertRuntimePrimitiveType(pipeline->desc.primType));
@@ -2725,15 +3243,8 @@ namespace nvrhi::metal3
                 uint32_t(m_CurrentGraphicsState.indexBuffer.offset / indexSize);
             params->indexBufferAddress = indexBuffer->getGpuVirtualAddress();
 
-            m_ReferencedNativeBuffers.push_back(drawInfoAllocation.buffer);
-            m_ReferencedNativeBuffers.push_back(drawParams.buffer);
-            m_ReferencedNativeBuffers.push_back(meshIndirectArgs.buffer);
-            m_ReferencedNativeBuffers.push_back(paramsAllocation.buffer);
-
-            // Generate IRRuntime per-draw records and mesh indirect args on the
-            // GPU, because the original indexed indirect args are GPU-owned.
             endEncoding();
-            id<MTLComputeCommandEncoder> compute = createComputeEncoder();
+            id<MTLComputeCommandEncoder> compute = getOrCreateComputeEncoder();
             [compute setComputePipelineState:fillState.pipeline];
             [compute setBuffer:indirectParams->buffer offset:0 atIndex:0];
             [compute setBuffer:drawInfoAllocation.buffer offset:drawInfoAllocation.offset atIndex:1];
@@ -2749,13 +3260,14 @@ namespace nvrhi::metal3
             const NSUInteger groups = (NSUInteger(drawCount) + threads - 1) / threads;
             [compute dispatchThreadgroups:MTLSizeMake(groups, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
-            [compute endEncoding];
+            endEncoding();
 
             id<MTLRenderCommandEncoder> renderEncoder = getOrCreateRenderEncoder();
             if (!renderEncoder)
                 return;
 
             applyGraphicsStateToEncoder(renderEncoder, m_CurrentGraphicsState);
+            m_GraphicsStateDirty = false;
             if (!m_GeometryEmulationDrawStateValid)
             {
                 if (traceMetalRuntime())
@@ -2796,9 +3308,6 @@ namespace nvrhi::metal3
                                   usage:MTLResourceUsageRead
                                  stages:MTLRenderStageObject | MTLRenderStageMesh];
 
-            // Replay the expanded draws through the mesh pipeline. The object and
-            // mesh stages receive the generated draw info and draw params for the
-            // current indirect draw entry.
             for (uint32_t drawIndex = 0; drawIndex < drawCount; ++drawIndex)
             {
                 [renderEncoder setObjectBuffer:drawInfoAllocation.buffer
@@ -2831,425 +3340,417 @@ namespace nvrhi::metal3
         if (!m_CurrentGraphicsStateValid || maxDrawCount == 0)
             return;
 
+        auto* framebuffer = static_cast<Framebuffer*>(m_CurrentGraphicsState.framebuffer);
         auto* pipeline = static_cast<GraphicsPipeline*>(m_CurrentGraphicsState.pipeline);
         auto* indexBuffer = static_cast<Buffer*>(m_CurrentGraphicsState.indexBuffer.buffer);
         auto* indirectParams = static_cast<Buffer*>(m_CurrentGraphicsState.indirectParams);
         auto* indirectCount = static_cast<Buffer*>(m_CurrentGraphicsState.indirectCountBuffer);
-        if (!pipeline || !indexBuffer || !indexBuffer->buffer || !indirectParams || !indirectParams->buffer ||
-            !indirectCount || !indirectCount->buffer)
+        if (!framebuffer || !pipeline || !indexBuffer || !indexBuffer->buffer ||
+            !indirectParams || !indirectParams->buffer || !indirectCount || !indirectCount->buffer)
         {
             if (traceMetalRuntime())
-                m_Context.warning("[metal3-trace] drawIndexedIndirectCount skipped: missing pipeline/index/args/count buffer");
+                m_Context.warning("[metal3-trace] drawIndexedIndirectCount skipped: missing framebuffer/pipeline/index/args/count buffer");
             return;
         }
 
-        if (pipeline->usesGeometryEmulation)
-        {
-            // Converted geometry shaders run as Metal object/mesh pipelines, so
-            // the normal indexed-draw ICB path cannot replay them. Use the GS
-            // emulation path that writes mesh-threadgroup commands
-            drawIndexedIndirectCountGeometryEmulation(paramOffsetBytes, countOffsetBytes, maxDrawCount);
-            return;
-        }
+        // If switching framebuffers from an earlier queued batch, flush the earlier batch first.
+        if (m_PendingIndirectFramebuffer && m_PendingIndirectFramebuffer != framebuffer)
+            flushPendingIndirectDraws();
 
-        const IndexedIndirectIcbFillState& fillState = getIndexedIndirectIcbFillState(m_Context);
-        if (!fillState.pipeline || !fillState.icbEncoder)
-        {
-            m_Context.warning("[metal3] counted indexed indirect draw skipped because the ICB helper pipeline is unavailable");
-            return;
-        }
-
-        id<MTLRenderCommandEncoder> renderEncoder = getOrCreateRenderEncoder();
-        if (!renderEncoder)
-            return;
-        endEncoding();
-        // Metal supports indexed indirect draws, but not NVRHI's counted
-        // indexed indirect operation directly. Generate a render ICB on the GPU
-        // from the same args/count buffers and execute it with a GPU-written
-        // MTLIndirectCommandBufferExecutionRange.
-
-        MTLIndirectCommandBufferDescriptor* icbDesc = [[MTLIndirectCommandBufferDescriptor alloc] init];
-        icbDesc.commandTypes = MTLIndirectCommandTypeDrawIndexed;
-        // The helper compute pass only writes the per-draw indexed commands.
-        // Pipeline state, vertex buffers, and the MSC argument table are inherited
-        // from the render encoder that later executes the ICB, so the graphics
-        // state must be restored before executeCommandsInBuffer below.
-        icbDesc.inheritPipelineState = YES;
-        icbDesc.inheritBuffers = YES;
-        icbDesc.maxVertexBufferBindCount = std::max<NSUInteger>(c_IrDrawArgumentsBindPoint + 1, c_MscVertexBufferBindPoint + 1);
-        icbDesc.maxFragmentBufferBindCount = 0;
-
-        // The page slices have nonzero offsets; propagate those exact offsets
-        // through the encoder and execute calls below.
-        NSUInteger icbCapacity = 0;
-        id<MTLIndirectCommandBuffer> icb =
-            m_TransientIndirectResources.acquireIndirectCommandBuffer(icbDesc, NSUInteger(maxDrawCount), nullptr, &icbCapacity);
-        const TransientBufferAllocation executionRange =
-            m_TransientIndirectResources.allocatePrivate(sizeof(MTLIndirectCommandBufferExecutionRange));
-        const TransientBufferAllocation paramsAllocation =
-            m_TransientIndirectResources.allocateShared(sizeof(IcbIndexedIndirectParams));
-        const TransientBufferAllocation icbArgumentBuffer =
-            m_TransientIndirectResources.allocateShared(fillState.icbEncoder.encodedLength);
-        if (!icb || !executionRange.buffer || !paramsAllocation.buffer || !paramsAllocation.cpuAddress ||
-            !icbArgumentBuffer.buffer || !icbArgumentBuffer.cpuAddress)
-        {
-            m_Context.error("[metal3] failed to allocate counted indexed indirect ICB resources");
-            return;
-        }
-
-        // Metal compute shaders receive an indirect command buffer through an
-        // argument buffer. This encodes the ICB object into that argument buffer
-        // so nvrhi_metal3_fill_indexed_indirect_icb can write render commands.
-        [fillState.icbEncoder setArgumentBuffer:icbArgumentBuffer.buffer offset:icbArgumentBuffer.offset];
-        [fillState.icbEncoder setIndirectCommandBuffer:icb atIndex:0];
-
-        // Small CPU-written constant block consumed by the helper shader. It
-        // describes where to read draw args/counts, how to interpret the index
-        // buffer, and which MSC runtime vertex-buffer slot should receive each
-        // draw's original D3D-style indirect argument record.
-        auto* params = reinterpret_cast<IcbIndexedIndirectParams*>(paramsAllocation.cpuAddress);
-        params->maxDrawCount = maxDrawCount;
-        params->paramOffsetBytes = paramOffsetBytes;
-        params->countOffsetBytes = countOffsetBytes;
-        params->indexType = m_CurrentGraphicsState.indexBuffer.format == Format::R16_UINT ? 0u : 1u;
-        params->indexBufferOffset = uint32_t(m_CurrentGraphicsState.indexBuffer.offset);
-        params->primitiveType = uint32_t(pipeline->primitiveType);
-        params->drawArgumentsBindPoint = c_IrDrawArgumentsBindPoint;
-
-        m_ReferencedNativeResources.push_back(icb);
-        m_ReferencedNativeBuffers.push_back(executionRange.buffer);
-        m_ReferencedNativeBuffers.push_back(paramsAllocation.buffer);
-        m_ReferencedNativeBuffers.push_back(icbArgumentBuffer.buffer);
-
-        // ICB memory is reused by Metal internally; reset the command range before
-        // the compute pass selectively fills commands 0..min(gpuCount,maxDrawCount).
-        id<MTLBlitCommandEncoder> blit = createBlitEncoder();
-        [blit resetCommandsInBuffer:icb withRange:NSMakeRange(0, icbCapacity)];
-        [blit endEncoding];
-
-        // Fill the ICB on the GPU. Thread 0 writes the execution range from the
-        // GPU count buffer, and each thread below that count writes one indexed
-        // draw command from indirectParams[tid].
-        id<MTLComputeCommandEncoder> compute = createComputeEncoder();
-        [compute setComputePipelineState:fillState.pipeline];
-        [compute setBuffer:indirectParams->buffer offset:0 atIndex:0];
-        [compute setBuffer:indirectCount->buffer offset:0 atIndex:1];
-        [compute setBuffer:executionRange.buffer offset:executionRange.offset atIndex:2];
-        [compute setBuffer:icbArgumentBuffer.buffer offset:icbArgumentBuffer.offset atIndex:3];
-        [compute setBuffer:indexBuffer->buffer offset:0 atIndex:4];
-        [compute setBuffer:paramsAllocation.buffer offset:paramsAllocation.offset atIndex:5];
-        [compute useResource:indirectParams->buffer usage:MTLResourceUsageRead];
-        [compute useResource:indirectCount->buffer usage:MTLResourceUsageRead];
-        [compute useResource:indexBuffer->buffer usage:MTLResourceUsageRead];
-        [compute useResource:executionRange.buffer usage:MTLResourceUsageWrite];
-        [compute useResource:icb usage:MTLResourceUsageWrite];
-        const NSUInteger threads = std::max<NSUInteger>(1, fillState.pipeline.threadExecutionWidth);
-        const NSUInteger groups = (NSUInteger(maxDrawCount) + threads - 1) / threads;
-        [compute dispatchThreadgroups:MTLSizeMake(groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
-        [compute endEncoding];
-
-        renderEncoder = getOrCreateRenderEncoder();
-        // The blit/compute work above closes the original render encoder. Since
-        // this ICB inherits pipeline and buffer state from the executing render
-        // encoder, restore the full graphics state before executeCommandsInBuffer.
-        applyGraphicsStateToEncoder(renderEncoder, m_CurrentGraphicsState);
-        [renderEncoder useResource:icb usage:MTLResourceUsageRead];
-        [renderEncoder useResource:executionRange.buffer usage:MTLResourceUsageRead];
-        [renderEncoder useResource:indirectParams->buffer usage:MTLResourceUsageRead];
-        [renderEncoder useResource:indexBuffer->buffer usage:MTLResourceUsageRead];
-        // Execute only the GPU-written range. This is what turns NVRHI's count
-        // buffer into Metal's MTLIndirectCommandBufferExecutionRange.
-        [renderEncoder executeCommandsInBuffer:icb indirectBuffer:executionRange.buffer
-                          indirectBufferOffset:executionRange.offset];
-    }
-
-    void CommandList::drawIndexedIndirectCountGeometryEmulation(
-        uint32_t paramOffsetBytes,
-        uint32_t countOffsetBytes,
-        uint32_t maxDrawCount)
-    {
-        if (maxDrawCount == 0)
-            return;
-        if (!m_GeometryEmulationDrawStateValid)
-        {
-            if (traceMetalRuntime())
-                m_Context.warning("[metal3-trace] drawIndexedIndirectCount skipped: geometry-emulation state was not fully bound");
-            return;
-        }
-
-        auto* pipeline = static_cast<GraphicsPipeline*>(m_CurrentGraphicsState.pipeline);
-        auto* indexBuffer = static_cast<Buffer*>(m_CurrentGraphicsState.indexBuffer.buffer);
-        auto* indirectParams = static_cast<Buffer*>(m_CurrentGraphicsState.indirectParams);
-        auto* indirectCount = static_cast<Buffer*>(m_CurrentGraphicsState.indirectCountBuffer);
-        if (!pipeline || !indexBuffer || !indexBuffer->buffer || !indirectParams || !indirectParams->buffer ||
-            !indirectCount || !indirectCount->buffer)
-        {
-            if (traceMetalRuntime())
-                m_Context.warning("[metal3-trace] geometry-emulation drawIndexedIndirectCount skipped: missing pipeline/index/args/count buffer");
-            return;
-        }
-
-        if (pipeline->geometryVertexSizeInBytes == 0 ||
-            pipeline->geometryMaxInputPrimitivesPerMeshThreadgroup == 0)
-        {
-            m_Context.warning("[metal3] geometry-emulation drawIndexedIndirectCount skipped: invalid GS reflection values");
-            return;
-        }
-
-        const uint64_t requiredParamBytes =
-            uint64_t(paramOffsetBytes) + uint64_t(maxDrawCount) * sizeof(DrawIndexedIndirectArguments);
-        if (requiredParamBytes > indirectParams->desc.byteSize)
-        {
-            m_Context.warning("[metal3-trace] geometry-emulation drawIndexedIndirectCount range exceeds args buffer: required=" +
-                std::to_string(requiredParamBytes) + " bufferSize=" + std::to_string(indirectParams->desc.byteSize) +
-                " args='" + indirectParams->desc.debugName + "'");
-            return;
-        }
-
-        const uint64_t requiredCountBytes = uint64_t(countOffsetBytes) + sizeof(uint32_t);
-        if (requiredCountBytes > indirectCount->desc.byteSize)
-        {
-            m_Context.warning("[metal3-trace] geometry-emulation drawIndexedIndirectCount count offset exceeds count buffer: required=" +
-                std::to_string(requiredCountBytes) + " bufferSize=" + std::to_string(indirectCount->desc.byteSize) +
-                " count='" + indirectCount->desc.debugName + "'");
-            return;
-        }
-
-        const uint32_t indexSize = m_CurrentGraphicsState.indexBuffer.format == Format::R32_UINT ? 4u : 2u;
-        if (m_CurrentGraphicsState.indexBuffer.offset % indexSize != 0)
-        {
-            m_Context.warning("[metal3-trace] geometry-emulation counted indexed indirect draw has an unaligned index buffer offset");
-            return;
-        }
-
-        if (@available(macOS 14.0, *))
-        {
-            // Counted geometry-emulation draws need compute-written mesh commands
-            // in an ICB. macOS 14 is the first version with the mesh ICB support
-            // this path relies on.
-            const GeometryIndexedIndirectCountIcbFillState& fillState =
-                getGeometryIndexedIndirectCountIcbFillState(m_Context);
-            if (!fillState.pipeline || !fillState.icbEncoder)
-            {
-                m_Context.warning("[metal3] geometry-emulation counted indexed indirect draw skipped because the ICB helper pipeline is unavailable");
-                return;
-            }
-            // The compute pass records complete ICB commands, so it needs stable
-            // buffers for every table the object/mesh/fragment stages will read
-            // when those commands are executed later by the render encoder.
-            id<MTLBuffer> vertexBufferTable = m_GeometryEmulationVertexBuffers;
-            const NSUInteger vertexBufferTableOffset = m_GeometryEmulationVertexBuffersOffset;
-            const ArgumentTableAllocation objectArgumentTable = getOrCreateArgumentTable(pipeline->objectBindingPlan, m_CurrentGraphicsState.bindings);
-            const ArgumentTableAllocation meshArgumentTable = getOrCreateArgumentTable(pipeline->meshBindingPlan, m_CurrentGraphicsState.bindings);
-            const ArgumentTableAllocation fragmentArgumentTable = pipeline->desc.PS
-                ? getOrCreateArgumentTable(pipeline->fragmentBindingPlan, m_CurrentGraphicsState.bindings)
-                : ArgumentTableAllocation{};
-            if (!vertexBufferTable ||
-                (pipeline->objectBindingPlan.resourceCount != 0 && !objectArgumentTable.buffer) ||
-                (pipeline->meshBindingPlan.resourceCount != 0 && !meshArgumentTable.buffer) ||
-                (pipeline->fragmentBindingPlan.resourceCount != 0 && !fragmentArgumentTable.buffer))
-            {
-                m_Context.warning("[metal3] geometry-emulation counted indexed indirect draw skipped because reflected state tables are missing");
-                return;
-            }
-
-            const NSUInteger drawInfoStride = sizeof(IRRuntimeDrawInfo);
-            const NSUInteger drawParamsStride = sizeof(IRRuntimeDrawParams);
-            const NSUInteger drawInfoSize = drawInfoStride * NSUInteger(maxDrawCount);
-            const NSUInteger drawParamsSize = drawParamsStride * NSUInteger(maxDrawCount);
-
-            MTLIndirectCommandBufferDescriptor* icbDesc = [[MTLIndirectCommandBufferDescriptor alloc] init];
-            icbDesc.commandTypes = MTLIndirectCommandTypeDrawMeshThreadgroups;
-            icbDesc.inheritPipelineState = YES;
-            // These commands need per-draw IR runtime buffers at slots 4/5, so
-            // they cannot inherit buffers from the parent encoder. Encode every
-            // object/mesh/fragment buffer the converted GS pipeline needs.
-            icbDesc.inheritBuffers = NO;
-            icbDesc.maxObjectBufferBindCount = std::max<NSUInteger>(
-                kIRArgumentBufferUniformsBindPoint + 1,
-                std::max<NSUInteger>(kIRArgumentBufferDrawArgumentsBindPoint + 1,
-                    kIRArgumentBufferBindPoint + 1));
-            icbDesc.maxMeshBufferBindCount = std::max<NSUInteger>(
-                kIRArgumentBufferUniformsBindPoint + 1,
-                std::max<NSUInteger>(kIRArgumentBufferDrawArgumentsBindPoint + 1,
-                    kIRArgumentBufferBindPoint + 1));
-            icbDesc.maxFragmentBufferBindCount = kIRArgumentBufferBindPoint + 1;
-
-            // The ICB is whole-object pooled; the supporting buffers are page
-            // slices and therefore must keep their returned offsets.
-            NSUInteger icbCapacity = 0;
-            id<MTLIndirectCommandBuffer> icb =
-                m_TransientIndirectResources.acquireIndirectCommandBuffer(icbDesc, NSUInteger(maxDrawCount), nullptr, &icbCapacity);
-            const TransientBufferAllocation executionRange =
-                m_TransientIndirectResources.allocatePrivate(sizeof(MTLIndirectCommandBufferExecutionRange));
-            const TransientBufferAllocation drawInfo = m_TransientIndirectResources.allocatePrivate(drawInfoSize);
-            const TransientBufferAllocation drawParams = m_TransientIndirectResources.allocatePrivate(drawParamsSize);
-            const TransientBufferAllocation paramsAllocation =
-                m_TransientIndirectResources.allocateShared(sizeof(GeometryIndexedIndirectCountParams));
-            const TransientBufferAllocation icbArgumentBuffer =
-                m_TransientIndirectResources.allocateShared(fillState.icbEncoder.encodedLength);
-            if (!icb || !executionRange.buffer || !drawInfo.buffer || !drawParams.buffer ||
-                !paramsAllocation.buffer || !paramsAllocation.cpuAddress ||
-                !icbArgumentBuffer.buffer || !icbArgumentBuffer.cpuAddress)
-            {
-                m_Context.error("[metal3] failed to allocate geometry-emulation counted indexed indirect ICB resources");
-                return;
-            }
-
-            // Metal exposes the ICB to a compute shader through an argument
-            // buffer. The helper writes render_command entries into this ICB.
-            [fillState.icbEncoder setArgumentBuffer:icbArgumentBuffer.buffer offset:icbArgumentBuffer.offset];
-            [fillState.icbEncoder setIndirectCommandBuffer:icb atIndex:0];
-
-            // CPU-written constants tell the helper where to read the GPU count
-            // and args, how to interpret the current index buffer, and whether
-            // optional reflected argument tables must be encoded into each command.
-            auto* params = reinterpret_cast<GeometryIndexedIndirectCountParams*>(paramsAllocation.cpuAddress);
-            params->maxDrawCount = maxDrawCount;
-            params->paramOffsetBytes = paramOffsetBytes;
-            params->countOffsetBytes = countOffsetBytes;
-            params->primitiveType = uint32_t(convertRuntimePrimitiveType(pipeline->desc.primType));
-            params->gsVertexSizeInBytes = pipeline->geometryVertexSizeInBytes;
-            params->gsMaxInputPrimitivesPerMeshThreadgroup =
-                pipeline->geometryMaxInputPrimitivesPerMeshThreadgroup;
-            params->gsInstanceCount = pipeline->geometryInstanceCount;
-            params->indexType = uint32_t(convertIndexFormat(m_CurrentGraphicsState.indexBuffer.format));
-            params->indexBufferOffsetInElements =
-                uint32_t(m_CurrentGraphicsState.indexBuffer.offset / indexSize);
-            params->indexBufferAddress = indexBuffer->getGpuVirtualAddress();
-            params->hasObjectArgumentTable = objectArgumentTable.buffer ? 1u : 0u;
-            params->hasMeshArgumentTable = meshArgumentTable.buffer ? 1u : 0u;
-            params->hasFragmentArgumentTable = fragmentArgumentTable.buffer ? 1u : 0u;
-
-            m_ReferencedNativeResources.push_back(icb);
-            m_ReferencedNativeBuffers.push_back(executionRange.buffer);
-            m_ReferencedNativeBuffers.push_back(drawInfo.buffer);
-            m_ReferencedNativeBuffers.push_back(drawParams.buffer);
-            m_ReferencedNativeBuffers.push_back(paramsAllocation.buffer);
-            m_ReferencedNativeBuffers.push_back(icbArgumentBuffer.buffer);
-            m_ReferencedNativeBuffers.push_back(vertexBufferTable);
-            if (objectArgumentTable.buffer)
-                m_ReferencedNativeBuffers.push_back(objectArgumentTable.buffer);
-            if (meshArgumentTable.buffer)
-                m_ReferencedNativeBuffers.push_back(meshArgumentTable.buffer);
-            if (fragmentArgumentTable.buffer)
-                m_ReferencedNativeBuffers.push_back(fragmentArgumentTable.buffer);
-
+        // If a render pass is currently open (e.g. a regular draw ran earlier on the
+        // same pass), close it before accumulating ICB fills so compute fills run
+        // cleanly before the new render pass executes the ICB commands.
+        if (m_RenderEncoder)
             endEncoding();
 
-            // Reset the full possible command range; the compute pass only writes
-            // commands below min(gpuCount, maxDrawCount), and executeCommands uses
-            // the GPU-written range to skip the rest.
-            id<MTLBlitCommandEncoder> blit = createBlitEncoder();
-            [blit resetCommandsInBuffer:icb withRange:NSMakeRange(0, icbCapacity)];
-            [blit endEncoding];
+        m_PendingIndirectFramebuffer = framebuffer;
+        m_PendingIndirectDraws.push_back(PendingCountedIndirectDraw{
+            m_CurrentGraphicsState,
+            paramOffsetBytes,
+            countOffsetBytes,
+            maxDrawCount
+        });
+    }
 
-            // Fill the per-draw IRRuntime records and ICB commands on GPU. This is
-            // the counted part of the path: the shader reads indirectCount and no
-            // CPU-side loop or readback is needed.
-            id<MTLComputeCommandEncoder> compute = createComputeEncoder();
-            if (!compute)
+    void CommandList::flushPendingIndirectDraws()
+    {
+        if (m_PendingIndirectDraws.empty())
+            return;
+
+        std::vector<PendingCountedIndirectDraw> batch = std::move(m_PendingIndirectDraws);
+        m_PendingIndirectDraws.clear();
+        Framebuffer* batchFramebuffer = m_PendingIndirectFramebuffer;
+        m_PendingIndirectFramebuffer = nullptr;
+
+        if (!batchFramebuffer)
+            return;
+
+        struct PreparedIndirectDraw
+        {
+            const PendingCountedIndirectDraw* source = nullptr;
+            bool isGeometryEmulation = false;
+            id<MTLComputePipelineState> computePipeline = nil;
+            id<MTLIndirectCommandBuffer> icb = nil;
+            TransientBufferAllocation executionRange{};
+            TransientBufferAllocation paramsAllocation{};
+            TransientBufferAllocation icbArgumentBuffer{};
+            TransientBufferAllocation drawInfo{};
+            TransientBufferAllocation drawParams{};
+            id<MTLBuffer> vertexBufferTable = nil;
+            NSUInteger vertexBufferTableOffset = 0;
+            ArgumentTableAllocation objectArgumentTable{};
+            ArgumentTableAllocation meshArgumentTable{};
+            ArgumentTableAllocation fragmentArgumentTable{};
+            id<MTLBuffer> indirectParamsBuffer = nil;
+            id<MTLBuffer> indirectCountBuffer = nil;
+            id<MTLBuffer> indexBuffer = nil;
+        };
+
+        @autoreleasepool
+        {
+            std::vector<PreparedIndirectDraw> prepared;
+            prepared.reserve(batch.size());
+
+            MTLIndirectCommandBufferDescriptor* standardIcbDesc = nil;
+            MTLIndirectCommandBufferDescriptor* geometryIcbDesc = nil;
+
+            for (const PendingCountedIndirectDraw& item : batch)
             {
-                m_Context.error("[metal3] failed to create compute encoder for geometry counted indexed indirect ICB fill");
-                return;
+                auto* pipeline = static_cast<GraphicsPipeline*>(item.state.pipeline);
+                auto* indexBuffer = static_cast<Buffer*>(item.state.indexBuffer.buffer);
+                auto* indirectParams = static_cast<Buffer*>(item.state.indirectParams);
+                auto* indirectCount = static_cast<Buffer*>(item.state.indirectCountBuffer);
+                if (!pipeline || !indexBuffer || !indexBuffer->buffer ||
+                    !indirectParams || !indirectParams->buffer ||
+                    !indirectCount || !indirectCount->buffer)
+                    continue;
+
+                if (pipeline->usesGeometryEmulation)
+                {
+                    if (@available(macOS 14.0, *))
+                    {
+                        if (pipeline->geometryVertexSizeInBytes == 0 ||
+                            pipeline->geometryMaxInputPrimitivesPerMeshThreadgroup == 0)
+                            continue;
+
+                        const uint64_t requiredParamBytes =
+                            uint64_t(item.paramOffsetBytes) + uint64_t(item.maxDrawCount) * sizeof(DrawIndexedIndirectArguments);
+                        const uint64_t requiredCountBytes = uint64_t(item.countOffsetBytes) + sizeof(uint32_t);
+                        if (requiredParamBytes > indirectParams->desc.byteSize ||
+                            requiredCountBytes > indirectCount->desc.byteSize)
+                            continue;
+
+                        const uint32_t indexSize = item.state.indexBuffer.format == Format::R32_UINT ? 4u : 2u;
+                        if (item.state.indexBuffer.offset % indexSize != 0)
+                            continue;
+
+                        const GeometryIndexedIndirectCountIcbFillState& fillState =
+                            getGeometryIndexedIndirectCountIcbFillState(m_Context);
+                        if (!fillState.pipeline || !fillState.icbEncoder)
+                            continue;
+
+                        id<MTLBuffer> vertexBufferTable = nil;
+                        NSUInteger vertexBufferTableOffset = 0;
+                        if (!prepareGeometryEmulationVertexBuffers(*pipeline, item.state, vertexBufferTable, vertexBufferTableOffset))
+                            continue;
+
+                        const ArgumentTableAllocation objectArgTable = getOrCreateArgumentTable(pipeline->objectBindingPlan, item.state.bindings);
+                        const ArgumentTableAllocation meshArgTable = getOrCreateArgumentTable(pipeline->meshBindingPlan, item.state.bindings);
+                        const ArgumentTableAllocation fragmentArgTable = pipeline->desc.PS
+                            ? getOrCreateArgumentTable(pipeline->fragmentBindingPlan, item.state.bindings)
+                            : ArgumentTableAllocation{};
+                        if (!vertexBufferTable ||
+                            (pipeline->objectBindingPlan.resourceCount != 0 && !objectArgTable.buffer) ||
+                            (pipeline->meshBindingPlan.resourceCount != 0 && !meshArgTable.buffer) ||
+                            (pipeline->fragmentBindingPlan.resourceCount != 0 && !fragmentArgTable.buffer))
+                            continue;
+
+                        if (!geometryIcbDesc)
+                        {
+                            geometryIcbDesc = [[MTLIndirectCommandBufferDescriptor alloc] init];
+                            geometryIcbDesc.commandTypes = MTLIndirectCommandTypeDrawMeshThreadgroups;
+                            geometryIcbDesc.inheritPipelineState = YES;
+                            geometryIcbDesc.inheritBuffers = NO;
+                            geometryIcbDesc.maxObjectBufferBindCount = std::max<NSUInteger>(
+                                kIRArgumentBufferUniformsBindPoint + 1,
+                                std::max<NSUInteger>(kIRArgumentBufferDrawArgumentsBindPoint + 1,
+                                    kIRArgumentBufferBindPoint + 1));
+                            geometryIcbDesc.maxMeshBufferBindCount = std::max<NSUInteger>(
+                                kIRArgumentBufferUniformsBindPoint + 1,
+                                std::max<NSUInteger>(kIRArgumentBufferDrawArgumentsBindPoint + 1,
+                                    kIRArgumentBufferBindPoint + 1));
+                            geometryIcbDesc.maxFragmentBufferBindCount = kIRArgumentBufferBindPoint + 1;
+                        }
+
+                        NSUInteger icbBaseIndex = 0;
+                        id<MTLIndirectCommandBuffer> icb =
+                            m_TransientIndirectResources.acquireIndirectCommandBufferRange(
+                                geometryIcbDesc, NSUInteger(item.maxDrawCount), &icbBaseIndex);
+                        const TransientBufferAllocation executionRange =
+                            m_TransientIndirectResources.allocatePrivate(sizeof(MTLIndirectCommandBufferExecutionRange));
+                        const TransientBufferAllocation drawInfo =
+                            m_TransientIndirectResources.allocatePrivate(sizeof(IRRuntimeDrawInfo) * NSUInteger(item.maxDrawCount));
+                        const TransientBufferAllocation drawParams =
+                            m_TransientIndirectResources.allocatePrivate(sizeof(IRRuntimeDrawParams) * NSUInteger(item.maxDrawCount));
+                        const TransientBufferAllocation paramsAllocation =
+                            m_TransientIndirectResources.allocateShared(sizeof(GeometryIndexedIndirectCountParams));
+                        const TransientBufferAllocation icbArgumentBuffer =
+                            m_TransientIndirectResources.allocateShared(fillState.icbEncoder.encodedLength);
+                        if (!icb || !executionRange.buffer || !drawInfo.buffer || !drawParams.buffer ||
+                            !paramsAllocation.buffer || !paramsAllocation.cpuAddress ||
+                            !icbArgumentBuffer.buffer || !icbArgumentBuffer.cpuAddress)
+                            continue;
+
+                        [fillState.icbEncoder setArgumentBuffer:icbArgumentBuffer.buffer offset:icbArgumentBuffer.offset];
+                        [fillState.icbEncoder setIndirectCommandBuffer:icb atIndex:0];
+
+                        auto* params = reinterpret_cast<GeometryIndexedIndirectCountParams*>(paramsAllocation.cpuAddress);
+                        params->maxDrawCount = item.maxDrawCount;
+                        params->paramOffsetBytes = item.paramOffsetBytes;
+                        params->countOffsetBytes = item.countOffsetBytes;
+                        params->primitiveType = uint32_t(convertRuntimePrimitiveType(pipeline->desc.primType));
+                        params->gsVertexSizeInBytes = pipeline->geometryVertexSizeInBytes;
+                        params->gsMaxInputPrimitivesPerMeshThreadgroup =
+                            pipeline->geometryMaxInputPrimitivesPerMeshThreadgroup;
+                        params->gsInstanceCount = pipeline->geometryInstanceCount;
+                        params->indexType = uint32_t(convertIndexFormat(item.state.indexBuffer.format));
+                        params->indexBufferOffsetInElements =
+                            uint32_t(item.state.indexBuffer.offset / indexSize);
+                        params->indexBufferAddress = indexBuffer->getGpuVirtualAddress();
+                        params->hasObjectArgumentTable = objectArgTable.buffer ? 1u : 0u;
+                        params->hasMeshArgumentTable = meshArgTable.buffer ? 1u : 0u;
+                        params->hasFragmentArgumentTable = fragmentArgTable.buffer ? 1u : 0u;
+                        params->icbBaseIndex = uint32_t(icbBaseIndex);
+                        params->pad = 0;
+
+                        PreparedIndirectDraw p{};
+                        p.source = &item;
+                        p.isGeometryEmulation = true;
+                        p.computePipeline = fillState.pipeline;
+                        p.icb = icb;
+                        p.executionRange = executionRange;
+                        p.paramsAllocation = paramsAllocation;
+                        p.icbArgumentBuffer = icbArgumentBuffer;
+                        p.drawInfo = drawInfo;
+                        p.drawParams = drawParams;
+                        p.vertexBufferTable = vertexBufferTable;
+                        p.vertexBufferTableOffset = vertexBufferTableOffset;
+                        p.objectArgumentTable = objectArgTable;
+                        p.meshArgumentTable = meshArgTable;
+                        p.fragmentArgumentTable = fragmentArgTable;
+                        p.indirectParamsBuffer = indirectParams->buffer;
+                        p.indirectCountBuffer = indirectCount->buffer;
+                        p.indexBuffer = indexBuffer->buffer;
+                        prepared.push_back(p);
+                    }
+                }
+                else
+                {
+                    const IndexedIndirectIcbFillState& fillState = getIndexedIndirectIcbFillState(m_Context);
+                    if (!fillState.pipeline || !fillState.icbEncoder)
+                        continue;
+
+                    if (!standardIcbDesc)
+                    {
+                        standardIcbDesc = [[MTLIndirectCommandBufferDescriptor alloc] init];
+                        standardIcbDesc.commandTypes = MTLIndirectCommandTypeDrawIndexed;
+                        standardIcbDesc.inheritPipelineState = YES;
+                        standardIcbDesc.inheritBuffers = YES;
+                        standardIcbDesc.maxVertexBufferBindCount =
+                            std::max<NSUInteger>(c_IrDrawArgumentsBindPoint + 1, c_MscVertexBufferBindPoint + 1);
+                        standardIcbDesc.maxFragmentBufferBindCount = 0;
+                    }
+
+                    NSUInteger icbBaseIndex = 0;
+                    id<MTLIndirectCommandBuffer> icb =
+                        m_TransientIndirectResources.acquireIndirectCommandBufferRange(
+                            standardIcbDesc, NSUInteger(item.maxDrawCount), &icbBaseIndex);
+                    const TransientBufferAllocation executionRange =
+                        m_TransientIndirectResources.allocatePrivate(sizeof(MTLIndirectCommandBufferExecutionRange));
+                    const TransientBufferAllocation paramsAllocation =
+                        m_TransientIndirectResources.allocateShared(sizeof(IcbIndexedIndirectParams));
+                    const TransientBufferAllocation icbArgumentBuffer =
+                        m_TransientIndirectResources.allocateShared(fillState.icbEncoder.encodedLength);
+                    if (!icb || !executionRange.buffer || !paramsAllocation.buffer || !paramsAllocation.cpuAddress ||
+                        !icbArgumentBuffer.buffer || !icbArgumentBuffer.cpuAddress)
+                        continue;
+
+                    [fillState.icbEncoder setArgumentBuffer:icbArgumentBuffer.buffer offset:icbArgumentBuffer.offset];
+                    [fillState.icbEncoder setIndirectCommandBuffer:icb atIndex:0];
+
+                    auto* params = reinterpret_cast<IcbIndexedIndirectParams*>(paramsAllocation.cpuAddress);
+                    params->maxDrawCount = item.maxDrawCount;
+                    params->paramOffsetBytes = item.paramOffsetBytes;
+                    params->countOffsetBytes = item.countOffsetBytes;
+                    params->indexType = item.state.indexBuffer.format == Format::R16_UINT ? 0u : 1u;
+                    params->indexBufferOffset = uint32_t(item.state.indexBuffer.offset);
+                    params->primitiveType = uint32_t(pipeline->primitiveType);
+                    params->drawArgumentsBindPoint = c_IrDrawArgumentsBindPoint;
+                    params->icbBaseIndex = uint32_t(icbBaseIndex);
+
+                    PreparedIndirectDraw p{};
+                    p.source = &item;
+                    p.isGeometryEmulation = false;
+                    p.computePipeline = fillState.pipeline;
+                    p.icb = icb;
+                    p.executionRange = executionRange;
+                    p.paramsAllocation = paramsAllocation;
+                    p.icbArgumentBuffer = icbArgumentBuffer;
+                    p.indirectParamsBuffer = indirectParams->buffer;
+                    p.indirectCountBuffer = indirectCount->buffer;
+                    p.indexBuffer = indexBuffer->buffer;
+                    prepared.push_back(p);
+                }
             }
-            [compute setComputePipelineState:fillState.pipeline];
-            [compute setBuffer:indirectParams->buffer offset:0 atIndex:0];
-            [compute setBuffer:indirectCount->buffer offset:0 atIndex:1];
-            [compute setBuffer:executionRange.buffer offset:executionRange.offset atIndex:2];
-            [compute setBuffer:icbArgumentBuffer.buffer offset:icbArgumentBuffer.offset atIndex:3];
-            [compute setBuffer:drawInfo.buffer offset:drawInfo.offset atIndex:4];
-            [compute setBuffer:drawParams.buffer offset:drawParams.offset atIndex:5];
-            [compute setBuffer:paramsAllocation.buffer offset:paramsAllocation.offset atIndex:6];
-            [compute setBuffer:vertexBufferTable offset:vertexBufferTableOffset atIndex:7];
-            [compute setBuffer:(objectArgumentTable.buffer ? objectArgumentTable.buffer : paramsAllocation.buffer)
-                        offset:(objectArgumentTable.buffer ? objectArgumentTable.offset : paramsAllocation.offset) atIndex:8];
-            [compute setBuffer:(meshArgumentTable.buffer ? meshArgumentTable.buffer : paramsAllocation.buffer)
-                        offset:(meshArgumentTable.buffer ? meshArgumentTable.offset : paramsAllocation.offset) atIndex:9];
-            [compute setBuffer:(fragmentArgumentTable.buffer ? fragmentArgumentTable.buffer : paramsAllocation.buffer)
-                        offset:(fragmentArgumentTable.buffer ? fragmentArgumentTable.offset : paramsAllocation.offset) atIndex:10];
-            [compute useResource:indirectParams->buffer usage:MTLResourceUsageRead];
-            [compute useResource:indirectCount->buffer usage:MTLResourceUsageRead];
-            [compute useResource:indexBuffer->buffer usage:MTLResourceUsageRead];
-            [compute useResource:executionRange.buffer usage:MTLResourceUsageWrite];
-            [compute useResource:drawInfo.buffer usage:MTLResourceUsageWrite];
-            [compute useResource:drawParams.buffer usage:MTLResourceUsageWrite];
-            [compute useResource:icbArgumentBuffer.buffer usage:MTLResourceUsageRead];
-            [compute useResource:vertexBufferTable usage:MTLResourceUsageRead];
-            if (objectArgumentTable.buffer)
-                [compute useResource:objectArgumentTable.buffer usage:MTLResourceUsageRead];
-            if (meshArgumentTable.buffer)
-                [compute useResource:meshArgumentTable.buffer usage:MTLResourceUsageRead];
-            if (fragmentArgumentTable.buffer)
-                [compute useResource:fragmentArgumentTable.buffer usage:MTLResourceUsageRead];
-            [compute useResource:icb usage:MTLResourceUsageWrite];
 
-            const NSUInteger threads = std::max<NSUInteger>(1, fillState.pipeline.threadExecutionWidth);
-            const NSUInteger groups = (NSUInteger(maxDrawCount) + threads - 1) / threads;
-            [compute dispatchThreadgroups:MTLSizeMake(groups, 1, 1)
-                    threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
-            [compute endEncoding];
+            if (prepared.empty())
+                return;
 
+            // Pass 2: Execute ALL ICB-fill compute dispatches in a SINGLE compute encoder
+            // (and zero resetCommandsInBuffer blit encoders — the kernels call command.reset()).
+            id<MTLComputeCommandEncoder> compute = getOrCreateComputeEncoder();
+            if (!compute)
+                return;
+
+            id<MTLComputePipelineState> boundComputePso = nil;
+            for (const PreparedIndirectDraw& p : prepared)
+            {
+                if (boundComputePso != p.computePipeline)
+                {
+                    [compute setComputePipelineState:p.computePipeline];
+                    boundComputePso = p.computePipeline;
+                }
+
+                if (p.isGeometryEmulation)
+                {
+                    [compute setBuffer:p.indirectParamsBuffer offset:0 atIndex:0];
+                    [compute setBuffer:p.indirectCountBuffer offset:0 atIndex:1];
+                    [compute setBuffer:p.executionRange.buffer offset:p.executionRange.offset atIndex:2];
+                    [compute setBuffer:p.icbArgumentBuffer.buffer offset:p.icbArgumentBuffer.offset atIndex:3];
+                    [compute setBuffer:p.drawInfo.buffer offset:p.drawInfo.offset atIndex:4];
+                    [compute setBuffer:p.drawParams.buffer offset:p.drawParams.offset atIndex:5];
+                    [compute setBuffer:p.paramsAllocation.buffer offset:p.paramsAllocation.offset atIndex:6];
+                    [compute setBuffer:p.vertexBufferTable offset:p.vertexBufferTableOffset atIndex:7];
+                    [compute setBuffer:(p.objectArgumentTable.buffer ? p.objectArgumentTable.buffer : p.paramsAllocation.buffer)
+                                offset:(p.objectArgumentTable.buffer ? p.objectArgumentTable.offset : p.paramsAllocation.offset) atIndex:8];
+                    [compute setBuffer:(p.meshArgumentTable.buffer ? p.meshArgumentTable.buffer : p.paramsAllocation.buffer)
+                                offset:(p.meshArgumentTable.buffer ? p.meshArgumentTable.offset : p.paramsAllocation.offset) atIndex:9];
+                    [compute setBuffer:(p.fragmentArgumentTable.buffer ? p.fragmentArgumentTable.buffer : p.paramsAllocation.buffer)
+                                offset:(p.fragmentArgumentTable.buffer ? p.fragmentArgumentTable.offset : p.paramsAllocation.offset) atIndex:10];
+
+                    id<MTLResource> readResources[8];
+                    NSUInteger readCount = 0;
+                    readResources[readCount++] = p.indirectParamsBuffer;
+                    readResources[readCount++] = p.indirectCountBuffer;
+                    readResources[readCount++] = p.indexBuffer;
+                    readResources[readCount++] = p.icbArgumentBuffer.buffer;
+                    readResources[readCount++] = p.vertexBufferTable;
+                    if (p.objectArgumentTable.buffer) readResources[readCount++] = p.objectArgumentTable.buffer;
+                    if (p.meshArgumentTable.buffer) readResources[readCount++] = p.meshArgumentTable.buffer;
+                    if (p.fragmentArgumentTable.buffer) readResources[readCount++] = p.fragmentArgumentTable.buffer;
+                    [compute useResources:readResources count:readCount usage:MTLResourceUsageRead];
+
+                    id<MTLResource> writeResources[4] = { p.executionRange.buffer, p.drawInfo.buffer, p.drawParams.buffer, p.icb };
+                    [compute useResources:writeResources count:4 usage:MTLResourceUsageWrite];
+                }
+                else
+                {
+                    [compute setBuffer:p.indirectParamsBuffer offset:0 atIndex:0];
+                    [compute setBuffer:p.indirectCountBuffer offset:0 atIndex:1];
+                    [compute setBuffer:p.executionRange.buffer offset:p.executionRange.offset atIndex:2];
+                    [compute setBuffer:p.icbArgumentBuffer.buffer offset:p.icbArgumentBuffer.offset atIndex:3];
+                    [compute setBuffer:p.indexBuffer offset:0 atIndex:4];
+                    [compute setBuffer:p.paramsAllocation.buffer offset:p.paramsAllocation.offset atIndex:5];
+
+                    id<MTLResource> readResources[3] = { p.indirectParamsBuffer, p.indirectCountBuffer, p.indexBuffer };
+                    [compute useResources:readResources count:3 usage:MTLResourceUsageRead];
+                    id<MTLResource> writeResources[2] = { p.executionRange.buffer, p.icb };
+                    [compute useResources:writeResources count:2 usage:MTLResourceUsageWrite];
+                }
+
+                const NSUInteger threads = std::max<NSUInteger>(1, p.computePipeline.threadExecutionWidth);
+                const NSUInteger groups = (NSUInteger(p.source->maxDrawCount) + threads - 1) / threads;
+                [compute dispatchThreadgroups:MTLSizeMake(groups, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+            }
+            endEncoding();
+
+            // Pass 3: Open ONE TBDR render pass for batchFramebuffer and replay all
+            // prepared ICB draws with differential graphics state updates.
+            IFramebuffer* savedFramebuffer = m_CurrentGraphicsState.framebuffer;
+            m_CurrentGraphicsState.framebuffer = batchFramebuffer;
             id<MTLRenderCommandEncoder> renderEncoder = getOrCreateRenderEncoder();
+            m_CurrentGraphicsState.framebuffer = savedFramebuffer;
             if (!renderEncoder)
                 return;
 
-            applyGraphicsStateToEncoder(renderEncoder, m_CurrentGraphicsState);
-            if (!m_GeometryEmulationDrawStateValid)
+            for (const PreparedIndirectDraw& p : prepared)
             {
-                if (traceMetalRuntime())
-                    m_Context.warning("[metal3-trace] drawIndexedIndirectCount skipped: geometry-emulation state restore failed");
-                return;
+                applyGraphicsStateToEncoder(renderEncoder, p.source->state);
+
+                if (p.isGeometryEmulation)
+                {
+                    if (@available(macOS 14.0, *))
+                    {
+                        // Bind the pre-uploaded vertexBufferTable so the mesh pipeline
+                        // and ICB reference the exact same table without re-uploading.
+                        m_GeometryEmulationVertexBuffers = p.vertexBufferTable;
+                        m_GeometryEmulationVertexBuffersOffset = p.vertexBufferTableOffset;
+                        m_GeometryEmulationDrawStateValid = true;
+                        [renderEncoder setObjectBuffer:p.vertexBufferTable offset:p.vertexBufferTableOffset atIndex:0];
+
+                        id<MTLResource> omResources[5] = {
+                            p.icb, p.executionRange.buffer, p.indexBuffer, p.drawInfo.buffer, p.drawParams.buffer
+                        };
+                        [renderEncoder useResources:omResources
+                                              count:5
+                                              usage:MTLResourceUsageRead
+                                             stages:MTLRenderStageObject | MTLRenderStageMesh];
+                        [renderEncoder useResource:p.vertexBufferTable
+                                             usage:MTLResourceUsageRead
+                                            stages:MTLRenderStageObject];
+                        if (p.objectArgumentTable.buffer)
+                            [renderEncoder useResource:p.objectArgumentTable.buffer
+                                                 usage:MTLResourceUsageRead
+                                                stages:MTLRenderStageObject];
+                        if (p.meshArgumentTable.buffer)
+                            [renderEncoder useResource:p.meshArgumentTable.buffer
+                                                 usage:MTLResourceUsageRead
+                                                stages:MTLRenderStageMesh];
+                        if (p.fragmentArgumentTable.buffer)
+                            [renderEncoder useResource:p.fragmentArgumentTable.buffer
+                                                 usage:MTLResourceUsageRead
+                                                stages:MTLRenderStageFragment];
+
+                        [renderEncoder executeCommandsInBuffer:p.icb
+                                                indirectBuffer:p.executionRange.buffer
+                                          indirectBufferOffset:p.executionRange.offset];
+                    }
+                }
+                else
+                {
+                    id<MTLResource> readResources[4] = {
+                        p.icb, p.executionRange.buffer, p.indirectParamsBuffer, p.indexBuffer
+                    };
+                    [renderEncoder useResources:readResources
+                                          count:4
+                                          usage:MTLResourceUsageRead
+                                         stages:MTLRenderStageVertex];
+                    [renderEncoder executeCommandsInBuffer:p.icb
+                                            indirectBuffer:p.executionRange.buffer
+                                      indirectBufferOffset:p.executionRange.offset];
+                }
             }
 
-            // The ICB inherits only pipeline state. Its commands contain buffer
-            // bindings, but explicit resource usage keeps Metal validation and
-            // hazard tracking aware of everything those commands can read.
-            [renderEncoder useResource:icb
-                                  usage:MTLResourceUsageRead
-                                 stages:MTLRenderStageObject | MTLRenderStageMesh];
-            [renderEncoder useResource:executionRange.buffer
-                                  usage:MTLResourceUsageRead
-                                 stages:MTLRenderStageObject | MTLRenderStageMesh];
-            [renderEncoder useResource:indexBuffer->buffer
-                                  usage:MTLResourceUsageRead
-                                 stages:MTLRenderStageObject | MTLRenderStageMesh];
-            [renderEncoder useResource:drawInfo.buffer
-                                  usage:MTLResourceUsageRead
-                                 stages:MTLRenderStageObject | MTLRenderStageMesh];
-            [renderEncoder useResource:drawParams.buffer
-                                  usage:MTLResourceUsageRead
-                                 stages:MTLRenderStageObject | MTLRenderStageMesh];
-            [renderEncoder useResource:vertexBufferTable
-                                  usage:MTLResourceUsageRead
-                                 stages:MTLRenderStageObject];
-            if (objectArgumentTable.buffer)
-                [renderEncoder useResource:objectArgumentTable.buffer
-                                      usage:MTLResourceUsageRead
-                                     stages:MTLRenderStageObject];
-            if (meshArgumentTable.buffer)
-                [renderEncoder useResource:meshArgumentTable.buffer
-                                      usage:MTLResourceUsageRead
-                                     stages:MTLRenderStageMesh];
-            if (fragmentArgumentTable.buffer)
-                [renderEncoder useResource:fragmentArgumentTable.buffer
-                                      usage:MTLResourceUsageRead
-                                     stages:MTLRenderStageFragment];
-
-            // Execute only commands 0..gpuCount-1, where gpuCount was clamped by
-            // the compute helper and written into executionRange on the GPU.
-            [renderEncoder executeCommandsInBuffer:icb
-                                    indirectBuffer:executionRange.buffer
-                              indirectBufferOffset:executionRange.offset];
-        }
-        else if (traceMetalRuntime())
-        {
-            m_Context.warning("[metal3-trace] geometry-emulation drawIndexedIndirectCount requires macOS 14 mesh ICB support");
+            // Ensure any subsequent regular draw re-checks differential state cleanly.
+            m_GraphicsStateDirty = true;
         }
     }
 
     void CommandList::setComputeState(const ComputeState& state)
     {
+        flushPendingIndirectDraws();
+        flushPendingClearsForComputeBindings(state.bindings);
         m_CurrentComputeState = state;
         m_CurrentComputeStateValid = true;
         id<MTLComputeCommandEncoder> encoder = getOrCreateComputeEncoder();
@@ -3268,7 +3769,6 @@ namespace nvrhi::metal3
         const ArgumentTableAllocation allocation = getOrCreateArgumentTable(pipeline->computeBindingPlan, state.bindings);
         if (allocation.buffer)
         {
-            m_ReferencedNativeBuffers.push_back(allocation.buffer);
             [encoder setBuffer:allocation.buffer offset:allocation.offset atIndex:kIRArgumentBufferBindPoint];
             [encoder useResource:allocation.buffer usage:MTLResourceUsageRead];
             useArgumentTableResources(encoder, state.bindings, pipeline->computeBindingPlan);
@@ -3283,6 +3783,7 @@ namespace nvrhi::metal3
 
     void CommandList::dispatch(uint32_t groupsX, uint32_t groupsY, uint32_t groupsZ)
     {
+        flushPendingIndirectDraws();
         if (!m_CurrentComputeStateValid)
         {
             if (traceMetalRuntime())
@@ -3311,32 +3812,115 @@ namespace nvrhi::metal3
         m_GeometryEmulationVertexBuffers = nil;
         m_GeometryEmulationVertexBuffersOffset = 0;
 
-        [encoder setRenderPipelineState:pipeline->pipeline];
-        [encoder setDepthStencilState:pipeline->depthStencilState];
-        [encoder setTriangleFillMode:pipeline->fillMode];
-        [encoder setCullMode:pipeline->cullMode];
-        [encoder setFrontFacingWinding:pipeline->frontWinding];
-        [encoder setDepthBias:float(pipeline->desc.renderState.rasterState.depthBias)
-                    slopeScale:pipeline->desc.renderState.rasterState.slopeScaledDepthBias
-                         clamp:pipeline->desc.renderState.rasterState.depthBiasClamp];
+        RenderEncoderStateCache& cache = m_RenderEncoderState;
+        const bool firstBind = !cache.valid;
 
-        for (const Viewport& vp : state.viewport.viewports)
-            [encoder setViewport:MTLViewport{ vp.minX, vp.minY, vp.width(), vp.height(), vp.minZ, vp.maxZ }];
-        for (const Rect& rect : state.viewport.scissorRects)
-            [encoder setScissorRect:MTLScissorRect{ NSUInteger(rect.minX), NSUInteger(rect.minY), NSUInteger(rect.width()), NSUInteger(rect.height()) }];
-
-        for (const VertexBufferBinding& vb : state.vertexBuffers)
+        if (firstBind || cache.pipeline != pipeline)
         {
-            auto* buffer = static_cast<Buffer*>(vb.buffer);
-            if (traceMetalRuntime() && !buffer)
-                m_Context.warning("[metal3-trace] null vertex buffer at slot " + std::to_string(vb.slot));
-            [encoder setVertexBuffer:buffer ? buffer->buffer : nil offset:NSUInteger(vb.offset) atIndex:vb.slot];
-            [encoder setVertexBuffer:buffer ? buffer->buffer : nil offset:NSUInteger(vb.offset) atIndex:c_MscVertexBufferBindPoint + vb.slot];
+            [encoder setRenderPipelineState:pipeline->pipeline];
+            cache.pipeline = pipeline;
+        }
+        if (firstBind || cache.depthStencilState != pipeline->depthStencilState)
+        {
+            [encoder setDepthStencilState:pipeline->depthStencilState];
+            cache.depthStencilState = pipeline->depthStencilState;
+        }
+        if (firstBind || cache.fillMode != pipeline->fillMode)
+        {
+            [encoder setTriangleFillMode:pipeline->fillMode];
+            cache.fillMode = pipeline->fillMode;
+        }
+        if (firstBind || cache.cullMode != pipeline->cullMode)
+        {
+            [encoder setCullMode:pipeline->cullMode];
+            cache.cullMode = pipeline->cullMode;
+        }
+        if (firstBind || cache.frontWinding != pipeline->frontWinding)
+        {
+            [encoder setFrontFacingWinding:pipeline->frontWinding];
+            cache.frontWinding = pipeline->frontWinding;
         }
 
-        // Keep binding sets alive and report null resources once from the common
-        // graphics path. Shader resources, including volatile CBVs, are encoded
-        // through the reflected MSC argument tables below.
+        const float depthBias = float(pipeline->desc.renderState.rasterState.depthBias);
+        const float slopeScale = pipeline->desc.renderState.rasterState.slopeScaledDepthBias;
+        const float depthBiasClamp = pipeline->desc.renderState.rasterState.depthBiasClamp;
+        if (firstBind || cache.depthBias != depthBias || cache.slopeScale != slopeScale || cache.depthBiasClamp != depthBiasClamp)
+        {
+            [encoder setDepthBias:depthBias slopeScale:slopeScale clamp:depthBiasClamp];
+            cache.depthBias = depthBias;
+            cache.slopeScale = slopeScale;
+            cache.depthBiasClamp = depthBiasClamp;
+        }
+
+        if (state.viewport.viewports.size() == 1)
+        {
+            const Viewport& vp = state.viewport.viewports[0];
+            const MTLViewport mtlVp{ vp.minX, vp.minY, vp.width(), vp.height(), vp.minZ, vp.maxZ };
+            if (!cache.hasViewport ||
+                cache.viewport.originX != mtlVp.originX || cache.viewport.originY != mtlVp.originY ||
+                cache.viewport.width != mtlVp.width || cache.viewport.height != mtlVp.height ||
+                cache.viewport.znear != mtlVp.znear || cache.viewport.zfar != mtlVp.zfar)
+            {
+                [encoder setViewport:mtlVp];
+                cache.viewport = mtlVp;
+                cache.hasViewport = true;
+            }
+        }
+        else if (!state.viewport.viewports.empty())
+        {
+            for (const Viewport& vp : state.viewport.viewports)
+                [encoder setViewport:MTLViewport{ vp.minX, vp.minY, vp.width(), vp.height(), vp.minZ, vp.maxZ }];
+            cache.hasViewport = false;
+        }
+
+        if (state.viewport.scissorRects.size() == 1)
+        {
+            const Rect& rect = state.viewport.scissorRects[0];
+            const MTLScissorRect mtlScissor{ NSUInteger(rect.minX), NSUInteger(rect.minY), NSUInteger(rect.width()), NSUInteger(rect.height()) };
+            if (!cache.hasScissor ||
+                cache.scissor.x != mtlScissor.x || cache.scissor.y != mtlScissor.y ||
+                cache.scissor.width != mtlScissor.width || cache.scissor.height != mtlScissor.height)
+            {
+                [encoder setScissorRect:mtlScissor];
+                cache.scissor = mtlScissor;
+                cache.hasScissor = true;
+            }
+        }
+        else if (!state.viewport.scissorRects.empty())
+        {
+            for (const Rect& rect : state.viewport.scissorRects)
+                [encoder setScissorRect:MTLScissorRect{ NSUInteger(rect.minX), NSUInteger(rect.minY), NSUInteger(rect.width()), NSUInteger(rect.height()) }];
+            cache.hasScissor = false;
+        }
+
+        if (!pipeline->usesGeometryEmulation)
+        {
+            for (const VertexBufferBinding& vb : state.vertexBuffers)
+            {
+                auto* buffer = static_cast<Buffer*>(vb.buffer);
+                id<MTLBuffer> nativeBuf = buffer ? buffer->buffer : nil;
+                const NSUInteger offset = NSUInteger(vb.offset);
+                if (vb.slot < c_MaxVertexAttributes)
+                {
+                    if (!cache.vertexBufferBound[vb.slot] ||
+                        cache.vertexBuffers[vb.slot] != nativeBuf ||
+                        cache.vertexBufferOffsets[vb.slot] != offset)
+                    {
+                        [encoder setVertexBuffer:nativeBuf offset:offset atIndex:c_MscVertexBufferBindPoint + vb.slot];
+                        cache.vertexBuffers[vb.slot] = nativeBuf;
+                        cache.vertexBufferOffsets[vb.slot] = offset;
+                        cache.vertexBufferBound[vb.slot] = true;
+                    }
+                }
+                else
+                {
+                    [encoder setVertexBuffer:nativeBuf offset:offset atIndex:c_MscVertexBufferBindPoint + vb.slot];
+                }
+            }
+        }
+
+        cache.valid = true;
+
         applyGraphicsBindings(encoder, state);
 
         if (pipeline->usesGeometryEmulation)
@@ -3364,26 +3948,28 @@ namespace nvrhi::metal3
             bindGraphicsArgumentTable(encoder, state.bindings, pipeline->fragmentBindingPlan, MTLRenderStageFragment);
         }
     }
-    /*
-    // Builds the Metal Shader Converter descriptor table for one shader stage.
-    // The pipeline's reflected binding plan tells us which argument-table index
-    // each HLSL resource occupies, and layoutIndex selects the matching NVRHI
-    // binding set from the current graphics/compute state.
-    */
-    ArgumentTableAllocation CommandList::createArgumentTable(const MetalStageBindingPlan& plan, const BindingSetVector& bindingSets)
+
+    ArgumentTableAllocation CommandList::createArgumentTable(const MetalStageBindingPlan& plan, const BindingSetVector& bindingSets, bool persistent)
     {
         ArgumentTableAllocation allocation;
         if (!plan.valid || plan.resourceCount == 0)
             return allocation;
 
         const size_t tableSize = sizeof(IRDescriptorTableEntry) * size_t(plan.resourceCount);
-        UploadAllocation upload = m_ArgumentTableManager.suballocate(tableSize, 256);
-        if (!upload.buffer || !upload.cpuAddress)
-            return allocation;
+        if (persistent)
+        {
+            allocation = m_PersistentArgumentTableCache.allocate(tableSize, 256);
+        }
+        else
+        {
+            UploadAllocation upload = m_ArgumentTableManager.suballocate(tableSize, 256);
+            allocation.buffer = upload.buffer;
+            allocation.offset = upload.offset;
+            allocation.cpuAddress = upload.cpuAddress;
+        }
+        if (!allocation.buffer || !allocation.cpuAddress)
+            return ArgumentTableAllocation{};
 
-        allocation.buffer = upload.buffer;
-        allocation.offset = upload.offset;
-        allocation.cpuAddress = upload.cpuAddress;
         ++m_ArgumentTableAllocationCount;
 
         auto* entries = static_cast<IRDescriptorTableEntry*>(allocation.cpuAddress);
@@ -3406,7 +3992,7 @@ namespace nvrhi::metal3
 
             if (!planEntry.layoutMatched)
             {
-                if (traceMetalRuntime())
+                if (traceArgumentTable)
                 {
                     static int unmatchedPlanLogCount = 0;
                     if (unmatchedPlanLogCount++ < 64)
@@ -3423,7 +4009,7 @@ namespace nvrhi::metal3
             if (resource)
             {
                 const bool encodedResource = encodeArgumentTableEntry(&entries[planEntry.argumentIndex], *resource);
-                if (!encodedResource && traceMetalRuntime())
+                if (!encodedResource && traceArgumentTable)
                 {
                     static int failedEncodeLogCount = 0;
                     if (failedEncodeLogCount++ < 64)
@@ -3434,51 +4020,8 @@ namespace nvrhi::metal3
                             " space=" + std::to_string(planEntry.space) +
                             " type=" + resourceTypeName(resource->type));
                 }
-                if (traceArgumentTable)
-                {
-                    static int entryLogCount = 0;
-                    if (entryLogCount++ < 256)
-                    {
-                        std::string details = "[metal3-trace] descriptor entry: shader='" + plan.debugName +
-                            "' stage=" + std::string(utils::ShaderStageToString(plan.stage)) +
-                            " arg=" + std::to_string(planEntry.argumentIndex) +
-                            " slot=" + std::to_string(planEntry.slot) +
-                            " space=" + std::to_string(planEntry.space) +
-                            " type=" + resourceTypeName(resource->type);
-                        if (resource->type == ResourceType::VolatileConstantBuffer)
-                        {
-                            auto* buffer = static_cast<Buffer*>(resource->resource.Get());
-                            auto allocationIt = buffer ? m_VolatileBufferAllocations.find(buffer) : m_VolatileBufferAllocations.end();
-                            if (allocationIt != m_VolatileBufferAllocations.end() && allocationIt->second.allocation.buffer)
-                                details += " buffer='<volatile-upload>' offset=" +
-                                    std::to_string(allocationIt->second.allocation.offset + resource->bufferOffset) +
-                                    " size=" + std::to_string(allocationIt->second.writtenSize);
-                            else
-                                details += " volatile_allocation=<missing>";
-                        }
-                        else if (resource->buffer)
-                            details += " buffer='" + std::string(resource->buffer.label.UTF8String ?: "<unnamed>") +
-                                "' offset=" + std::to_string(resource->bufferOffset) +
-                                " size=" + std::to_string(resource->bufferSize) +
-                                " native_size=" + std::to_string(resource->buffer.length);
-                        else if (resource->texture)
-                            details += " texture='" + std::string(resource->texture.label.UTF8String ?: "<unnamed>") + "'";
-                        else if (resource->sampler)
-                            details += " sampler=<native>";
-                        else
-                            details += " native_resource=<null>";
-                        const IRDescriptorTableEntry& encoded = entries[planEntry.argumentIndex];
-                        std::ostringstream encodedFields;
-                        encodedFields << std::hex
-                            << " gpu_va=0x" << encoded.gpuVA
-                            << " texture_view_id=0x" << encoded.textureViewID
-                            << " metadata=0x" << encoded.metadata;
-                        details += encodedFields.str();
-                        m_Context.info(details);
-                    }
-                }
             }
-            else if (traceMetalRuntime())
+            else if (traceArgumentTable)
             {
                 static int missingResourceLogCount = 0;
                 if (missingResourceLogCount++ < 64)
@@ -3508,24 +4051,29 @@ namespace nvrhi::metal3
             return allocation;
         }
 
-        if (planContainsVolatileConstantBuffer(plan))
-            return createArgumentTable(plan, bindingSets);
+        if (plan.hasVolatileConstantBuffer)
+            return createArgumentTable(plan, bindingSets, false);
 
-        MetalArgumentTableCacheKey key = makeArgumentTableCacheKey(plan, bindingSets);
-        for (const MetalArgumentTableCacheEntry& entry : m_ArgumentTableCache)
+        const MetalArgumentTableCacheKey key = makeArgumentTableCacheKey(plan, bindingSets);
+        const bool canPersist = !bindingSetsHaveDynamicNativeResources(plan, bindingSets);
+        if (canPersist)
         {
-            if (entry.key == key)
-                return entry.allocation;
+            if (m_PersistentArgumentTableCache.find(key, allocation))
+                return allocation;
+
+            allocation = createArgumentTable(plan, bindingSets, true);
+            if (allocation.buffer)
+                m_PersistentArgumentTableCache.insert(key, allocation);
+            return allocation;
         }
 
-        allocation = createArgumentTable(plan, bindingSets);
-        if (!allocation.buffer)
-            return allocation;
+        auto it = m_TransientArgumentTableCache.find(key);
+        if (it != m_TransientArgumentTableCache.end())
+            return it->second;
 
-        MetalArgumentTableCacheEntry entry;
-        entry.key = std::move(key);
-        entry.allocation = allocation;
-        m_ArgumentTableCache.push_back(std::move(entry));
+        allocation = createArgumentTable(plan, bindingSets, false);
+        if (allocation.buffer)
+            m_TransientArgumentTableCache.emplace(key, allocation);
         return allocation;
     }
 
@@ -3539,28 +4087,63 @@ namespace nvrhi::metal3
         if (!allocation.buffer)
             return;
 
-        m_ReferencedNativeBuffers.push_back(allocation.buffer);
-
+        bool tableChanged = false;
         if ((stages & MTLRenderStageVertex) != 0)
-            [encoder setVertexBuffer:allocation.buffer offset:allocation.offset atIndex:kIRArgumentBufferBindPoint];
+        {
+            if (m_RenderEncoderState.vertexArgTable.buffer != allocation.buffer ||
+                m_RenderEncoderState.vertexArgTable.offset != allocation.offset)
+            {
+                [encoder setVertexBuffer:allocation.buffer offset:allocation.offset atIndex:kIRArgumentBufferBindPoint];
+                m_RenderEncoderState.vertexArgTable = { allocation.buffer, allocation.offset };
+                tableChanged = true;
+            }
+        }
         if ((stages & MTLRenderStageFragment) != 0)
-            [encoder setFragmentBuffer:allocation.buffer offset:allocation.offset atIndex:kIRArgumentBufferBindPoint];
+        {
+            if (m_RenderEncoderState.fragmentArgTable.buffer != allocation.buffer ||
+                m_RenderEncoderState.fragmentArgTable.offset != allocation.offset)
+            {
+                [encoder setFragmentBuffer:allocation.buffer offset:allocation.offset atIndex:kIRArgumentBufferBindPoint];
+                m_RenderEncoderState.fragmentArgTable = { allocation.buffer, allocation.offset };
+                tableChanged = true;
+            }
+        }
         if (@available(macOS 13.0, *))
         {
             if ((stages & MTLRenderStageObject) != 0)
-                [encoder setObjectBuffer:allocation.buffer offset:allocation.offset atIndex:kIRArgumentBufferBindPoint];
+            {
+                if (m_RenderEncoderState.objectArgTable.buffer != allocation.buffer ||
+                    m_RenderEncoderState.objectArgTable.offset != allocation.offset)
+                {
+                    [encoder setObjectBuffer:allocation.buffer offset:allocation.offset atIndex:kIRArgumentBufferBindPoint];
+                    m_RenderEncoderState.objectArgTable = { allocation.buffer, allocation.offset };
+                    tableChanged = true;
+                }
+            }
             if ((stages & MTLRenderStageMesh) != 0)
-                [encoder setMeshBuffer:allocation.buffer offset:allocation.offset atIndex:kIRArgumentBufferBindPoint];
+            {
+                if (m_RenderEncoderState.meshArgTable.buffer != allocation.buffer ||
+                    m_RenderEncoderState.meshArgTable.offset != allocation.offset)
+                {
+                    [encoder setMeshBuffer:allocation.buffer offset:allocation.offset atIndex:kIRArgumentBufferBindPoint];
+                    m_RenderEncoderState.meshArgTable = { allocation.buffer, allocation.offset };
+                    tableChanged = true;
+                }
+            }
         }
 
-        [encoder useResource:allocation.buffer usage:MTLResourceUsageRead stages:stages];
+        if (tableChanged)
+            [encoder useResource:allocation.buffer usage:MTLResourceUsageRead stages:stages];
+
         useArgumentTableResources(encoder, bindingSets, plan, stages);
     }
 
-    bool CommandList::bindGeometryEmulationVertexBuffers(
-        id<MTLRenderCommandEncoder> encoder,
+    bool CommandList::prepareGeometryEmulationVertexBuffers(
         const GraphicsPipeline& pipeline,
-        const GraphicsState& state)
+        const GraphicsState& state,
+        id<MTLBuffer> __strong& outBuffer,
+        NSUInteger& outOffset,
+        std::vector<__unsafe_unretained id<MTLResource>>* outUsedVertexBuffers)
     {
         auto* inputLayout = static_cast<InputLayout*>(pipeline.desc.inputLayout.Get());
         if (!inputLayout)
@@ -3575,19 +4158,8 @@ namespace nvrhi::metal3
         for (const VertexAttributeDesc& attr : inputLayout->attributes)
         {
             if (attr.bufferIndex >= c_IrRuntimeVertexBufferCount)
-            {
-                if (traceMetalRuntime())
-                    m_Context.warning("[metal3-trace] geometry-emulation vertex buffer slot exceeds IRRuntimeVertexBuffers capacity: slot=" +
-                        std::to_string(attr.bufferIndex));
                 return false;
-            }
-
             requiredSlots[attr.bufferIndex] = true;
-            if (strides[attr.bufferIndex] != 0 && strides[attr.bufferIndex] != attr.elementStride && traceMetalRuntime())
-            {
-                m_Context.warning("[metal3-trace] geometry-emulation input layout has mismatched strides for slot " +
-                    std::to_string(attr.bufferIndex));
-            }
             strides[attr.bufferIndex] = attr.elementStride;
         }
 
@@ -3596,38 +4168,13 @@ namespace nvrhi::metal3
         for (const VertexBufferBinding& vb : state.vertexBuffers)
         {
             if (vb.slot >= c_IrRuntimeVertexBufferCount)
-            {
-                if (traceMetalRuntime())
-                    m_Context.warning("[metal3-trace] geometry-emulation vertex buffer slot exceeds IRRuntimeVertexBuffers capacity: slot=" +
-                        std::to_string(vb.slot));
                 return false;
-            }
-
             if (!requiredSlots[vb.slot])
                 continue;
 
             auto* buffer = static_cast<Buffer*>(vb.buffer);
-            if (!buffer || !buffer->buffer)
-            {
-                if (traceMetalRuntime())
-                    m_Context.warning("[metal3-trace] geometry-emulation vertex buffer is null at required slot " +
-                        std::to_string(vb.slot));
+            if (!buffer || !buffer->buffer || strides[vb.slot] == 0 || vb.offset > buffer->desc.byteSize)
                 return false;
-            }
-            if (strides[vb.slot] == 0)
-            {
-                if (traceMetalRuntime())
-                    m_Context.warning("[metal3-trace] geometry-emulation input layout has zero stride for slot " +
-                        std::to_string(vb.slot));
-                return false;
-            }
-            if (vb.offset > buffer->desc.byteSize)
-            {
-                if (traceMetalRuntime())
-                    m_Context.warning("[metal3-trace] geometry-emulation vertex buffer offset exceeds buffer size at slot " +
-                        std::to_string(vb.slot));
-                return false;
-            }
 
             const uint64_t remainingBytes = buffer->desc.byteSize - vb.offset;
             vertexBuffers[vb.slot].addr = buffer->getGpuVirtualAddress() + vb.offset;
@@ -3635,18 +4182,14 @@ namespace nvrhi::metal3
             vertexBuffers[vb.slot].stride = strides[vb.slot];
             boundSlots[vb.slot] = true;
 
-            [encoder useResource:buffer->buffer usage:MTLResourceUsageRead stages:MTLRenderStageObject];
+            if (outUsedVertexBuffers)
+                outUsedVertexBuffers->push_back(buffer->buffer);
         }
 
         for (uint32_t slot = 0; slot < c_IrRuntimeVertexBufferCount; ++slot)
         {
             if (requiredSlots[slot] && !boundSlots[slot])
-            {
-                if (traceMetalRuntime())
-                    m_Context.warning("[metal3-trace] geometry-emulation missing required vertex buffer slot " +
-                        std::to_string(slot));
                 return false;
-            }
         }
 
         UploadAllocation allocation = m_UploadManager.suballocate(sizeof(IRRuntimeVertexBuffers), 256);
@@ -3654,55 +4197,91 @@ namespace nvrhi::metal3
             return false;
 
         std::memcpy(allocation.cpuAddress, vertexBuffers, sizeof(IRRuntimeVertexBuffers));
-        m_ReferencedNativeBuffers.push_back(allocation.buffer);
-        m_GeometryEmulationVertexBuffers = allocation.buffer;
-        m_GeometryEmulationVertexBuffersOffset = allocation.offset;
-        [encoder setObjectBuffer:allocation.buffer offset:allocation.offset atIndex:0];
-        [encoder useResource:allocation.buffer usage:MTLResourceUsageRead stages:MTLRenderStageObject];
+        outBuffer = allocation.buffer;
+        outOffset = allocation.offset;
         return true;
     }
 
-    // this path basically exclusively exists for binding volatile contant buffers
-    // regular resources go through the argument table path. For graphics,
-    // volatile CB binding itself is driven by reflected per-stage plans so GS
-    // emulation does not bind unused object/mesh/fragment stage buffers.
+    bool CommandList::bindGeometryEmulationVertexBuffers(
+        id<MTLRenderCommandEncoder> encoder,
+        const GraphicsPipeline& pipeline,
+        const GraphicsState& state)
+    {
+        id<MTLBuffer> tableBuffer = nil;
+        NSUInteger tableOffset = 0;
+        std::vector<__unsafe_unretained id<MTLResource>> usedVertexBuffers;
+        if (!prepareGeometryEmulationVertexBuffers(pipeline, state, tableBuffer, tableOffset, &usedVertexBuffers))
+            return false;
+
+        if (!usedVertexBuffers.empty())
+        {
+            [encoder useResources:usedVertexBuffers.data()
+                            count:usedVertexBuffers.size()
+                            usage:MTLResourceUsageRead
+                           stages:MTLRenderStageObject];
+        }
+
+        m_GeometryEmulationVertexBuffers = tableBuffer;
+        m_GeometryEmulationVertexBuffersOffset = tableOffset;
+        [encoder setObjectBuffer:tableBuffer offset:tableOffset atIndex:0];
+        [encoder useResource:tableBuffer usage:MTLResourceUsageRead stages:MTLRenderStageObject];
+        return true;
+    }
+
+    // Keeps binding sets alive for the duration of this command list.
     void CommandList::applyGraphicsBindings(id<MTLRenderCommandEncoder> encoder, const GraphicsState& state)
     {
         (void)encoder;
+        const bool trace = traceMetalRuntime();
         for (IBindingSet* bindingSet : state.bindings)
         {
             auto* set = static_cast<BindingSet*>(bindingSet);
             if (!set) continue;
             referenceBindingSet(set);
-            for (const BindingSetItem& item : set->desc.bindings)
+            if (trace)
             {
-                if (traceMetalRuntime() && !item.resourceHandle)
-                    m_Context.warning("[metal3-trace] graphics binding has null resource: type=" +
-                        std::string(resourceTypeName(item.type)) + " slot=" + std::to_string(item.slot));
+                for (const BindingSetItem& item : set->desc.bindings)
+                {
+                    if (!item.resourceHandle)
+                        m_Context.warning("[metal3-trace] graphics binding has null resource: type=" +
+                            std::string(resourceTypeName(item.type)) + " slot=" + std::to_string(item.slot));
+                }
             }
         }
     }
 
     void CommandList::applyComputeBindings(id<MTLComputeCommandEncoder> encoder, const ComputeState& state)
     {
+        (void)encoder;
+        const bool trace = traceMetalRuntime();
         for (IBindingSet* bindingSet : state.bindings)
         {
             auto* set = static_cast<BindingSet*>(bindingSet);
             if (!set) continue;
             referenceBindingSet(set);
-            for (const BindingSetItem& item : set->desc.bindings)
+            if (trace)
             {
-                if (traceMetalRuntime() && !item.resourceHandle)
-                    m_Context.warning("[metal3-trace] compute binding has null resource: type=" +
-                        std::string(resourceTypeName(item.type)) + " slot=" + std::to_string(item.slot));
+                for (const BindingSetItem& item : set->desc.bindings)
+                {
+                    if (!item.resourceHandle)
+                        m_Context.warning("[metal3-trace] compute binding has null resource: type=" +
+                            std::string(resourceTypeName(item.type)) + " slot=" + std::to_string(item.slot));
+                }
             }
         }
     }
 
     void CommandList::referenceBindingSet(BindingSet* bindingSet)
     {
-        if (bindingSet)
-            m_ReferencedBindingSets.push_back(bindingSet);
+        if (!bindingSet)
+            return;
+        for (const BindingSet* existing : m_ReferencedBindingSetPtrs)
+        {
+            if (existing == bindingSet)
+                return;
+        }
+        m_ReferencedBindingSetPtrs.push_back(bindingSet);
+        m_ReferencedBindingSets.push_back(bindingSet);
     }
 
     // ---- stubs ----
@@ -3735,9 +4314,10 @@ namespace nvrhi::metal3
             m_Context.error("[nvrhi] Unsupported Metal staging texture copy.");
             return;
         }
-        endEncoding();
+        flushPendingIndirectDraws();
+        flushPendingClearsForTexture(texture->texture);
 
-        id<MTLBlitCommandEncoder> blit = createBlitEncoder();
+        id<MTLBlitCommandEncoder> blit = getOrCreateBlitEncoder();
         [blit copyFromTexture:texture->texture
               sourceSlice:srcResolved.arraySlice
               sourceLevel:srcResolved.mipLevel
@@ -3749,8 +4329,6 @@ namespace nvrhi::metal3
             destinationOffset:0
             destinationBytesPerRow:staging->rowPitch
             destinationBytesPerImage:staging->imageBytes];
-
-        [blit endEncoding];
 }
 
     void CommandList::copyTexture(ITexture* dest, const TextureSlice& destSlice, IStagingTexture* src, const TextureSlice& srcSlice)
@@ -3790,8 +4368,9 @@ namespace nvrhi::metal3
             NSUInteger(srcResolved.y) * staging->rowPitch +
             NSUInteger(srcResolved.x) * formatInfo.bytesPerBlock;
 
-        endEncoding();
-        id<MTLBlitCommandEncoder> blit = createBlitEncoder();
+        flushPendingIndirectDraws();
+        flushPendingClearsForTexture(texture->texture);
+        id<MTLBlitCommandEncoder> blit = getOrCreateBlitEncoder();
         [blit copyFromBuffer:staging->buffer
                 sourceOffset:sourceOffset
            sourceBytesPerRow:staging->rowPitch
@@ -3801,7 +4380,14 @@ namespace nvrhi::metal3
             destinationSlice:dstResolved.arraySlice
             destinationLevel:dstResolved.mipLevel
            destinationOrigin:MTLOriginMake(dstResolved.x, dstResolved.y, 0)];
-        [blit endEncoding];
+
+        if (texture->ownsTexture && !texture->desc.isRenderTarget && !texture->desc.isUAV)
+        {
+            if (std::find(m_BlitWrittenTextures.begin(), m_BlitWrittenTextures.end(), (id<MTLResource>)texture->texture) == m_BlitWrittenTextures.end())
+                m_BlitWrittenTextures.push_back(texture->texture);
+            m_RenderEncoderBlitTexturesSyncedStages = 0;
+            m_ComputeEncoderBlitTexturesSynced = false;
+        }
     }
 
     // TODO?: no push constant support yet
@@ -3834,6 +4420,7 @@ namespace nvrhi::metal3
             timer->active.exchange(true, std::memory_order_acq_rel))
             return;
         
+        flushPendingIndirectDraws();
         endEncoding();
         if (!static_cast<Device*>(m_Device)->acquireTimerQuerySamples(timer))
         {
@@ -3859,6 +4446,7 @@ namespace nvrhi::metal3
 
         if (m_ActiveTimerQuery == timer)
         {
+            flushPendingIndirectDraws();
             // Closing the encoder commits its end sample into the command
             // buffer before the next render-graph pass can begin.
             endEncoding();

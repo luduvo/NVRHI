@@ -28,6 +28,78 @@ namespace nvrhi::metal3
             messageCallback->message(MessageSeverity::Info, message.c_str());
     }
 
+    ResidencyManager::ResidencyManager(id<MTLDevice> device, id<MTLCommandQueue> queue)
+        : m_Queue(queue)
+    {
+        if (@available(macOS 15.0, *))
+        {
+            if (!device || !queue)
+                return;
+            @autoreleasepool
+            {
+                MTLResidencySetDescriptor* desc = [[MTLResidencySetDescriptor alloc] init];
+                desc.initialCapacity = 256;
+                desc.label = @"NVRHI Metal3 ResidencySet";
+                NSError* error = nil;
+                id<MTLResidencySet> set = [device newResidencySetWithDescriptor:desc error:&error];
+                if (set)
+                {
+                    [set commit];
+                    [queue addResidencySet:set];
+                    m_ResidencySet = set;
+                    m_Enabled = true;
+                }
+            }
+        }
+    }
+
+    ResidencyManager::~ResidencyManager()
+    {
+        if (@available(macOS 15.0, *))
+        {
+            if (m_ResidencySet && m_Queue)
+                [m_Queue removeResidencySet:(id<MTLResidencySet>)m_ResidencySet];
+        }
+        m_ResidencySet = nil;
+        m_Queue = nil;
+    }
+
+    void ResidencyManager::addAllocation(id allocation)
+    {
+        if (!m_Enabled || !allocation)
+            return;
+        if (@available(macOS 15.0, *))
+        {
+            std::lock_guard<std::mutex> lock(m_Mutex);
+            [(id<MTLResidencySet>)m_ResidencySet addAllocation:(id<MTLAllocation>)allocation];
+            m_Dirty.store(true, std::memory_order_release);
+        }
+    }
+
+    void ResidencyManager::removeAllocation(id allocation)
+    {
+        if (!m_Enabled || !allocation)
+            return;
+        if (@available(macOS 15.0, *))
+        {
+            std::lock_guard<std::mutex> lock(m_Mutex);
+            [(id<MTLResidencySet>)m_ResidencySet removeAllocation:(id<MTLAllocation>)allocation];
+            m_Dirty.store(true, std::memory_order_release);
+        }
+    }
+
+    void ResidencyManager::commitIfNeeded()
+    {
+        if (!m_Enabled || !m_Dirty.load(std::memory_order_acquire))
+            return;
+        if (@available(macOS 15.0, *))
+        {
+            std::lock_guard<std::mutex> lock(m_Mutex);
+            if (m_Dirty.exchange(false, std::memory_order_acq_rel))
+                [(id<MTLResidencySet>)m_ResidencySet commit];
+        }
+    }
+
     // device creation
     DeviceHandle createDevice(const DeviceDesc& desc)
     {
@@ -49,9 +121,13 @@ namespace nvrhi::metal3
 
         // queues, resoureces reserve, allocation, etc...
         m_Context.commonQueue = desc.commonQueue;
+        m_Context.residencyManager = std::make_shared<ResidencyManager>(m_Context.device, m_Context.commonQueue);
     }
 
-    Device::~Device() = default;
+    Device::~Device()
+    {
+        waitForIdle();
+    }
 
     Object Device::getNativeObject(ObjectType objectType)
     {

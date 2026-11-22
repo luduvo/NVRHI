@@ -78,7 +78,16 @@ namespace nvrhi::metal3
 
         texture->desc = d;
         texture->texture = nativeTexture;
+        texture->residencyManager = m_Context.residencyManager;
+        if (texture->residencyManager)
+            texture->residencyManager->addAllocation(nativeTexture);
         return TextureHandle::Create(texture);
+    }
+
+    Texture::~Texture()
+    {
+        if (ownsTexture && texture && residencyManager)
+            residencyManager->removeAllocation(texture);
     }
     
     // useful to create handle for textures created with native metal3, like for swapchains, etc

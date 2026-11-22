@@ -25,7 +25,17 @@ namespace nvrhi::metal3
         if (!d.debugName.empty())
             buffer->buffer.label = [NSString stringWithUTF8String:d.debugName.c_str()];
 
+        buffer->residencyManager = m_Context.residencyManager;
+        if (buffer->residencyManager)
+            buffer->residencyManager->addAllocation(buffer->buffer);
+
         return BufferHandle::Create(buffer);
+    }
+
+    Buffer::~Buffer()
+    {
+        if (ownsBuffer && buffer && residencyManager)
+            residencyManager->removeAllocation(buffer);
     }
 
     Object Buffer::getNativeObject(ObjectType objectType)

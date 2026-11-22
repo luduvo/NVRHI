@@ -106,15 +106,31 @@ namespace nvrhi::metal3
 
     struct MetalArgumentTableCacheKey
     {
-        const MetalStageBindingPlan* plan = nullptr;
-        std::vector<const BindingSet*> bindingSets;
-        std::vector<uint64_t> bindingSetVersions;
+        uint64_t planId = 0;
+        uint32_t bindingSetCount = 0;
+        std::array<uint64_t, c_MaxBindingLayouts> bindingSetIds{};
 
         bool operator==(const MetalArgumentTableCacheKey& other) const
         {
-            return plan == other.plan &&
-                bindingSets == other.bindingSets &&
-                bindingSetVersions == other.bindingSetVersions;
+            if (planId != other.planId || bindingSetCount != other.bindingSetCount)
+                return false;
+            for (uint32_t i = 0; i < bindingSetCount; ++i)
+            {
+                if (bindingSetIds[i] != other.bindingSetIds[i])
+                    return false;
+            }
+            return true;
+        }
+    };
+
+    struct MetalArgumentTableCacheKeyHash
+    {
+        size_t operator()(const MetalArgumentTableCacheKey& key) const noexcept
+        {
+            uint64_t h = key.planId ^ (uint64_t(key.bindingSetCount) << 56);
+            for (uint32_t i = 0; i < key.bindingSetCount; ++i)
+                h ^= key.bindingSetIds[i] + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            return size_t(h);
         }
     };
 
@@ -134,10 +150,26 @@ namespace nvrhi::metal3
         uint64_t metadata = 0;
     };
 
-    struct MetalArgumentTableCacheEntry
+    // Queue-attached MTLResidencySet manager (macOS 15+ / Metal 3.2).
+    // Shared via std::shared_ptr so resources can safely unregister on destruction
+    // regardless of teardown order relative to Device.
+    class ResidencyManager
     {
-        MetalArgumentTableCacheKey key;
-        ArgumentTableAllocation allocation;
+    public:
+        ResidencyManager(id<MTLDevice> device, id<MTLCommandQueue> queue);
+        ~ResidencyManager();
+
+        bool isEnabled() const { return m_Enabled; }
+        void addAllocation(id allocation);
+        void removeAllocation(id allocation);
+        void commitIfNeeded();
+
+    private:
+        id<MTLCommandQueue> m_Queue = nil;
+        id m_ResidencySet = nil;
+        std::mutex m_Mutex;
+        std::atomic<bool> m_Dirty{ false };
+        bool m_Enabled = false;
     };
 
     // implementation in metal3-constants.cpp
@@ -159,6 +191,7 @@ namespace nvrhi::metal3
     {
         id<MTLDevice> device;
         id<MTLCommandQueue> commonQueue;
+        std::shared_ptr<ResidencyManager> residencyManager;
 
         bool logBufferLifetime = false;
         IMessageCallback* messageCallback = nullptr;
@@ -185,7 +218,7 @@ namespace nvrhi::metal3
         size_t writtenSize = 0;
     };
 
-        // metal resource cache per nvrhi binding item
+    // metal resource cache per nvrhi binding item
     struct MetalBindingResource
     {
         ResourceType type = ResourceType::None;
@@ -214,6 +247,7 @@ namespace nvrhi::metal3
         UploadManager(const MTL3Context& context, size_t uploadChunkSize, size_t scratchMaxMem,
             bool isScratchBuffer, size_t minimumChunkSize = 4 * 1024 * 1024,
             size_t initialChunkCount = 0);
+        ~UploadManager();
         void beginCommandBuffer();
         void submitCommandBuffer(id<MTLCommandBuffer> commandBuffer);
         UploadAllocation suballocate(size_t size, size_t alignment);
@@ -238,6 +272,55 @@ namespace nvrhi::metal3
         std::vector<Chunk> m_Chunks;
 
         Chunk* findOrCreateChunk(size_t size, size_t alignment);
+    };
+
+    // Persistent cross-frame cache for immutable (non-volatile) MSC descriptor tables.
+    // Reuses encoded GPU buffers across frames so 1055-entry bindless tables are
+    // built once instead of every frame. Automatically retires old pages on GPU
+    // completion if the cache cap is exceeded.
+    class PersistentArgumentTableCache
+    {
+    public:
+        explicit PersistentArgumentTableCache(const MTL3Context& context);
+        ~PersistentArgumentTableCache();
+
+        void beginCommandBuffer();
+        void submitCommandBuffer(id<MTLCommandBuffer> commandBuffer);
+        bool find(const MetalArgumentTableCacheKey& key, ArgumentTableAllocation& outAllocation) const;
+        ArgumentTableAllocation allocate(size_t size, size_t alignment);
+        void insert(const MetalArgumentTableCacheKey& key, const ArgumentTableAllocation& allocation);
+        size_t getPageCount() const { return m_Pages.size(); }
+
+    private:
+        struct Page
+        {
+            id<MTLBuffer> buffer = nil;
+            uint8_t* cpuAddress = nullptr;
+            size_t capacity = 0;
+            size_t offset = 0;
+        };
+
+        struct RetiredPage
+        {
+            id<MTLBuffer> buffer = nil;
+            uint64_t retireSerial = 0;
+        };
+
+        static constexpr size_t kPageSize = 2 * 1024 * 1024;
+        static constexpr size_t kMaxTotalBytes = 16 * 1024 * 1024;
+        static constexpr size_t kMaxCachedTables = 1024;
+
+        const MTL3Context& m_Context;
+        uint64_t m_ActiveSerial = 0;
+        uint64_t m_SubmittedSerial = 0;
+        size_t m_TotalBytes = 0;
+        std::shared_ptr<std::atomic<uint64_t>> m_CompletedSerial;
+        std::vector<Page> m_Pages;
+        std::vector<RetiredPage> m_RetiredPages;
+        std::unordered_map<MetalArgumentTableCacheKey, ArgumentTableAllocation, MetalArgumentTableCacheKeyHash> m_Cache;
+
+        void reclaimRetiredPages();
+        void resetCache();
     };
 
     struct TransientBufferAllocation
@@ -268,14 +351,15 @@ namespace nvrhi::metal3
         };
 
         explicit TransientIndirectResourcePool(const MTL3Context& context);
+        ~TransientIndirectResourcePool();
         void beginCommandBuffer();
         void submitCommandBuffer(id<MTLCommandBuffer> commandBuffer);
         Stats getActiveStats() const;
         TransientBufferAllocation allocateShared(NSUInteger size, NSUInteger alignment = 256);
         TransientBufferAllocation allocatePrivate(NSUInteger size, NSUInteger alignment = 256);
-        id<MTLIndirectCommandBuffer> acquireIndirectCommandBuffer(
-            MTLIndirectCommandBufferDescriptor* descriptor, NSUInteger requiredCapacity,
-            bool* wasCreated = nullptr, NSUInteger* capacity = nullptr);
+        id<MTLIndirectCommandBuffer> acquireIndirectCommandBufferRange(
+            MTLIndirectCommandBufferDescriptor* descriptor, NSUInteger requiredCount,
+            NSUInteger* outBaseIndex, bool* wasCreated = nullptr, NSUInteger* capacity = nullptr);
 
     private:
         struct BufferPage
@@ -304,6 +388,7 @@ namespace nvrhi::metal3
         {
             IndirectCommandBufferKey key;
             NSUInteger capacity = 0;    // maxCommandCount used at creation
+            NSUInteger writeOffset = 0; // next free command index in this command buffer
             id<MTLIndirectCommandBuffer> commandBuffer = nil;
         };
 
@@ -336,11 +421,13 @@ namespace nvrhi::metal3
     class Texture : public RefCounter<ITexture>
     {
     public:
+        ~Texture() override;
         TextureDesc desc;
         id<MTLTexture> texture = nil;
-        NSUInteger memSize;
-        NSUInteger memAlign;
+        NSUInteger memSize = 0;
+        NSUInteger memAlign = 0;
         bool ownsTexture = true;
+        std::shared_ptr<ResidencyManager> residencyManager;
 
         const TextureDesc& getDesc() const override { return desc; }
         id<MTLTexture> getView(Format format, TextureSubresourceSet subresources, TextureDimension dimension);
@@ -363,9 +450,11 @@ namespace nvrhi::metal3
     class Buffer : public RefCounter<IBuffer>
     {
     public:
+        ~Buffer() override;
         BufferDesc desc;
         id<MTLBuffer> buffer = nil;
         bool ownsBuffer = true;
+        std::shared_ptr<ResidencyManager> residencyManager;
 
         const BufferDesc& getDesc() const override { return desc; }
         GpuVirtualAddress getGpuVirtualAddress() const override { return buffer ? buffer.gpuAddress : 0; }
@@ -683,6 +772,9 @@ namespace nvrhi::metal3
         id<MTLCommandBuffer> getNativeCommandBuffer() override;
         void setTracyGpuScope(const char* name, const char* file, const char* function, uint32_t line, void* context) override;
         void clearTracyGpuScope() override;
+
+        // Transfers ownership of the recorded command buffer to Device::executeCommandLists.
+        id<MTLCommandBuffer> takePendingCommandBuffer();
     private:
         struct TracyGpuScopeDesc
         {
@@ -693,18 +785,100 @@ namespace nvrhi::metal3
             void* context = nullptr;
             bool active = false;
         };
+
+        struct PendingColorClear
+        {
+            id<MTLTexture> texture = nil;
+            MipLevel mip = 0;
+            ArraySlice slice = 0;
+            MTLClearColor color{};
+        };
+
+        struct PendingDepthClear
+        {
+            id<MTLTexture> texture = nil;
+            MipLevel mip = 0;
+            ArraySlice slice = 0;
+            double depth = 0.0;
+        };
+
+        struct PendingCountedIndirectDraw
+        {
+            GraphicsState state;
+            uint32_t paramOffsetBytes = 0;
+            uint32_t countOffsetBytes = 0;
+            uint32_t maxDrawCount = 0;
+        };
+
+        struct EncoderUsedBindingSet
+        {
+            const BindingSet* set = nullptr;
+            MTLRenderStages readStages = 0;
+            MTLRenderStages readWriteStages = 0;
+        };
+
+        struct ComputeEncoderUsedBindingSet
+        {
+            const BindingSet* set = nullptr;
+            bool readUsed = false;
+            bool readWriteUsed = false;
+        };
+
+        struct BoundArgumentTable
+        {
+            id<MTLBuffer> buffer = nil;
+            NSUInteger offset = 0;
+        };
+
+        struct RenderEncoderStateCache
+        {
+            bool valid = false;
+            const GraphicsPipeline* pipeline = nullptr;
+            id<MTLDepthStencilState> depthStencilState = nil;
+            MTLTriangleFillMode fillMode = MTLTriangleFillModeFill;
+            MTLCullMode cullMode = MTLCullModeNone;
+            MTLWinding frontWinding = MTLWindingClockwise;
+            float depthBias = 0.f;
+            float slopeScale = 0.f;
+            float depthBiasClamp = 0.f;
+            bool hasViewport = false;
+            MTLViewport viewport{};
+            bool hasScissor = false;
+            MTLScissorRect scissor{};
+            std::array<id<MTLBuffer>, c_MaxVertexAttributes> vertexBuffers{};
+            std::array<NSUInteger, c_MaxVertexAttributes> vertexBufferOffsets{};
+            std::array<bool, c_MaxVertexAttributes> vertexBufferBound{};
+            BoundArgumentTable vertexArgTable{};
+            BoundArgumentTable fragmentArgTable{};
+            BoundArgumentTable objectArgTable{};
+            BoundArgumentTable meshArgTable{};
+
+            void reset()
+            {
+                valid = false;
+                pipeline = nullptr;
+                depthStencilState = nil;
+                hasViewport = false;
+                hasScissor = false;
+                vertexBuffers.fill(nil);
+                vertexBufferOffsets.fill(0);
+                vertexBufferBound.fill(false);
+                vertexArgTable = {};
+                fragmentArgTable = {};
+                objectArgTable = {};
+                meshArgTable = {};
+            }
+        };
+
         const MTL3Context& m_Context;
 
         IDevice* m_Device;
         
-        // i can prolly have Queue struct and pointer to object here
-        // but its not really needed, and neither does metal 3 demand it.
-        // would rather just have it inside m_Context like i have right now
-        //Queue* m_Queue;
         UploadManager m_UploadManager;
-        // Argument tables must use stable memory until command-buffer
-        // completion, but must not create a native MTLBuffer per draw.
+        // Transient ring buffer for volatile-CB and dynamic-resource argument tables.
         UploadManager m_ArgumentTableManager;
+        // Cross-frame cache for immutable (non-volatile) argument tables.
+        PersistentArgumentTableCache m_PersistentArgumentTableCache;
         TransientIndirectResourcePool m_TransientIndirectResources;
         
         CommandListParameters m_Desc;
@@ -715,6 +889,7 @@ namespace nvrhi::metal3
         MeshletState m_CurrentMeshletState;
         rt::State m_CurrentRayTracingState;
         bool m_CurrentGraphicsStateValid = false;
+        bool m_GraphicsStateDirty = false;
         bool m_CurrentComputeStateValid = false;
         bool m_CurrentMeshletStateValid = false;
         bool m_CurrentRayTracingStateValid = false;
@@ -727,23 +902,34 @@ namespace nvrhi::metal3
         bool m_BindingStatesDirty = false;
 
         // Cache for internal state
-
-        // not really tracked, cuz metal buffers expire once they commit
-        // kept for convenience (TODO?)
-        id<MTLCommandBuffer> trackedCmdBuffer;
+        id<MTLCommandBuffer> trackedCmdBuffer = nil;
+        id<MTLCommandBuffer> m_PendingSubmitCommandBuffer = nil;
         id<MTLRenderCommandEncoder> m_RenderEncoder = nil;
         id<MTLComputeCommandEncoder> m_ComputeEncoder = nil;
+        id<MTLBlitCommandEncoder> m_BlitEncoder = nil;
         TimerQuery* m_ActiveTimerQuery = nullptr;
         // The framebuffer whose attachments define m_RenderEncoder's active
         // render pass. Pipeline and binding changes are legal within that
         // pass; only a framebuffer change requires a new render encoder.
         Framebuffer* m_RenderEncoderFramebuffer = nullptr;
+        RenderEncoderStateCache m_RenderEncoderState;
+        std::vector<EncoderUsedBindingSet> m_RenderEncoderUsedBindingSets;
+        std::vector<ComputeEncoderUsedBindingSet> m_ComputeEncoderUsedBindingSets;
+        std::vector<__unsafe_unretained id<MTLResource>> m_BlitWrittenTextures;
+        MTLRenderStages m_RenderEncoderBlitTexturesSyncedStages = 0;
+        bool m_ComputeEncoderBlitTexturesSynced = false;
+
+        std::vector<PendingColorClear> m_PendingColorClears;
+        std::vector<PendingDepthClear> m_PendingDepthClears;
+        std::vector<PendingCountedIndirectDraw> m_PendingIndirectDraws;
+        Framebuffer* m_PendingIndirectFramebuffer = nullptr;
 
         std::vector<BindingSetHandle> m_ReferencedBindingSets;
+        std::vector<const BindingSet*> m_ReferencedBindingSetPtrs;
         std::vector<id<MTLBuffer>> m_ReferencedNativeBuffers;
         std::vector<id<MTLResource>> m_ReferencedNativeResources;
 
-        std::vector<MetalArgumentTableCacheEntry> m_ArgumentTableCache;
+        std::unordered_map<MetalArgumentTableCacheKey, ArgumentTableAllocation, MetalArgumentTableCacheKeyHash> m_TransientArgumentTableCache;
         uint64_t m_ArgumentTableAllocationCount = 0;
         size_t m_ArgumentTablePageCountAtOpen = 0;
 
@@ -758,25 +944,27 @@ namespace nvrhi::metal3
 #endif
 
         void endEncoding();
+        void flushPendingIndirectDraws();
+        void flushPendingClears();
+        void flushPendingClearsForTexture(id<MTLTexture> texture);
+        void flushPendingClearsForComputeBindings(const BindingSetVector& bindingSets);
         id<MTLRenderCommandEncoder> getOrCreateRenderEncoder();
+        id<MTLRenderCommandEncoder> ensureRenderEncoderAndApplyState();
         id<MTLComputeCommandEncoder> getOrCreateComputeEncoder();
-        id<MTLComputeCommandEncoder> createComputeEncoder();
-        id<MTLBlitCommandEncoder> createBlitEncoder();
+        id<MTLBlitCommandEncoder> getOrCreateBlitEncoder();
         void attachTimerQuery(MTLRenderPassDescriptor* desc);
         void attachTimerQuery(MTLComputePassDescriptor* desc);
         void attachTimerQuery(MTLBlitPassDescriptor* desc);
         ArgumentTableAllocation getOrCreateArgumentTable(const MetalStageBindingPlan& plan, const BindingSetVector& bindingSets);
-        ArgumentTableAllocation createArgumentTable(const MetalStageBindingPlan& plan, const BindingSetVector& bindingSets);
+        ArgumentTableAllocation createArgumentTable(const MetalStageBindingPlan& plan, const BindingSetVector& bindingSets, bool persistent);
         void bindGraphicsArgumentTable(id<MTLRenderCommandEncoder> encoder, const BindingSetVector& bindingSets, const MetalStageBindingPlan& plan, MTLRenderStages stages);
         bool encodeArgumentTableEntry(IRDescriptorTableEntry* entry, const MetalBindingResource& resource);
-        void useArgumentTableResource(id<MTLComputeCommandEncoder> encoder, const MetalBindingResource& resource);
-        void useArgumentTableResource(id<MTLRenderCommandEncoder> encoder, const MetalBindingResource& resource, MTLRenderStages stages);
         void useArgumentTableResources(id<MTLComputeCommandEncoder> encoder, const BindingSetVector& bindingSets, const MetalStageBindingPlan& plan);
         void useArgumentTableResources(id<MTLRenderCommandEncoder> encoder, const BindingSetVector& bindingSets, const MetalStageBindingPlan& plan, MTLRenderStages stages);
+        bool prepareGeometryEmulationVertexBuffers(const GraphicsPipeline& pipeline, const GraphicsState& state, id<MTLBuffer> __strong& outBuffer, NSUInteger& outOffset, std::vector<__unsafe_unretained id<MTLResource>>* outUsedVertexBuffers = nullptr);
         bool bindGeometryEmulationVertexBuffers(id<MTLRenderCommandEncoder> encoder, const GraphicsPipeline& pipeline, const GraphicsState& state);
         void drawIndirectGeometryEmulation(uint32_t offsetBytes, uint32_t drawCount);
         void drawIndexedIndirectGeometryEmulation(uint32_t offsetBytes, uint32_t drawCount);
-        void drawIndexedIndirectCountGeometryEmulation(uint32_t paramOffsetBytes, uint32_t countOffsetBytes, uint32_t maxDrawCount);
         void applyGraphicsStateToEncoder(id<MTLRenderCommandEncoder> encoder, const GraphicsState& state);
         void applyGraphicsBindings(id<MTLRenderCommandEncoder> encoder, const GraphicsState& state);
         void applyComputeBindings(id<MTLComputeCommandEncoder> encoder, const ComputeState& state);
@@ -818,9 +1006,10 @@ namespace nvrhi::metal3
         TextureHandle createHandleForNativeTexture(ObjectType objectType, Object texture, const TextureDesc& desc) override;
         bool updateTextureHandleForNativeTexture(
             ITexture* texture, ObjectType objectType, Object nativeTexture) override;
-
         void deferNextCommitForPresent() override;
         bool presentAndCommit(id<CAMetalDrawable> drawable) override;
+        void flushPendingCommandBuffer();
+
         StagingTextureHandle createStagingTexture(const TextureDesc& d, CpuAccessMode cpuAccess) override;
         void *mapStagingTexture(IStagingTexture* tex, const TextureSlice& slice, CpuAccessMode cpuAccess, size_t *outRowPitch) override;
         void unmapStagingTexture(IStagingTexture* tex) override;
