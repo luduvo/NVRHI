@@ -591,6 +591,7 @@ namespace nvrhi::metal3
     {
     public:
         dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);
+        std::atomic<uint64_t> targetValue{ 0 };
         std::atomic<bool> signaled{ true };
     };
     class TimerQuery : public RefCounter<ITimerQuery>
@@ -1124,6 +1125,16 @@ namespace nvrhi::metal3
         MTL3Context m_Context;
 
         std::mutex m_Mutex;
+        std::mutex m_QueueMutex;
+
+        id<MTLSharedEvent> m_SharedEvent = nil;
+        MTLSharedEventListener* m_SharedEventListener = nil;
+        dispatch_queue_t m_SharedEventQueue = nil;
+        uint64_t m_SubmittedEventValue = 0;
+        id<MTLCommandBuffer> m_PendingCommitCommandBuffer = nil;
+        bool m_DeferNextCommit = false;
+
+        void commitCommandBufferLocked(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable);
 
         static constexpr uint32_t kTimerSampleCount = 4096;
         static constexpr uint32_t kTimerPoolCount = 2;

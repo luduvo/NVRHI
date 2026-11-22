@@ -122,11 +122,24 @@ namespace nvrhi::metal3
         // queues, resoureces reserve, allocation, etc...
         m_Context.commonQueue = desc.commonQueue;
         m_Context.residencyManager = std::make_shared<ResidencyManager>(m_Context.device, m_Context.commonQueue);
+
+        if (m_Context.device)
+        {
+            m_SharedEvent = [m_Context.device newSharedEvent];
+            if (m_SharedEvent)
+            {
+                m_SharedEventQueue = dispatch_queue_create("nvrhi.metal3.shared_event", DISPATCH_QUEUE_SERIAL);
+                m_SharedEventListener = [[MTLSharedEventListener alloc] initWithDispatchQueue:m_SharedEventQueue];
+            }
+        }
     }
 
     Device::~Device()
     {
         waitForIdle();
+        m_SharedEventListener = nil;
+        m_SharedEvent = nil;
+        m_SharedEventQueue = nil;
     }
 
     Object Device::getNativeObject(ObjectType objectType)
@@ -155,8 +168,88 @@ namespace nvrhi::metal3
         return nullptr;
     }
 
+    void Device::commitCommandBufferLocked(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable)
+    {
+        if (!cb)
+            return;
+
+        if (m_Context.residencyManager)
+            m_Context.residencyManager->commitIfNeeded();
+
+        if (drawable)
+            [cb presentDrawable:drawable];
+
+        const uint64_t signalValue = ++m_SubmittedEventValue;
+        if (m_SharedEvent)
+            [cb encodeSignalEvent:m_SharedEvent value:signalValue];
+
+        [cb commit];
+    }
+
+    void Device::deferNextCommitForPresent()
+    {
+        std::lock_guard<std::mutex> lock(m_QueueMutex);
+        m_DeferNextCommit = true;
+    }
+
+    bool Device::presentAndCommit(id<CAMetalDrawable> drawable)
+    {
+        if (!drawable || !m_Context.commonQueue)
+            return false;
+
+        std::lock_guard<std::mutex> lock(m_QueueMutex);
+        m_DeferNextCommit = false;
+        id<MTLCommandBuffer> cb = m_PendingCommitCommandBuffer;
+        m_PendingCommitCommandBuffer = nil;
+        if (!cb)
+            cb = [m_Context.commonQueue commandBuffer];
+        if (!cb)
+            return false;
+
+        commitCommandBufferLocked(cb, drawable);
+        return true;
+    }
+
+    void Device::flushPendingCommandBuffer()
+    {
+        std::lock_guard<std::mutex> lock(m_QueueMutex);
+        m_DeferNextCommit = false;
+        if (m_PendingCommitCommandBuffer)
+        {
+            commitCommandBufferLocked(m_PendingCommitCommandBuffer, nil);
+            m_PendingCommitCommandBuffer = nil;
+        }
+    }
+
     bool Device::waitForIdle()
     {
+        uint64_t target = 0;
+        {
+            std::lock_guard<std::mutex> lock(m_QueueMutex);
+            m_DeferNextCommit = false;
+            if (m_PendingCommitCommandBuffer)
+            {
+                commitCommandBufferLocked(m_PendingCommitCommandBuffer, nil);
+                m_PendingCommitCommandBuffer = nil;
+            }
+            target = m_SubmittedEventValue;
+        }
+
+        if (m_SharedEvent && m_SharedEventListener)
+        {
+            if (target > 0 && m_SharedEvent.signaledValue < target)
+            {
+                dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+                [m_SharedEvent notifyListener:m_SharedEventListener
+                                      atValue:target
+                                        block:^(id<MTLSharedEvent>, uint64_t) {
+                    dispatch_semaphore_signal(sem);
+                }];
+                dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+            }
+            return true;
+        }
+
         id<MTLCommandBuffer> commandBuffer = [m_Context.commonQueue commandBuffer];
         [commandBuffer commit];
         [commandBuffer waitUntilCompleted];
@@ -413,14 +506,23 @@ namespace nvrhi::metal3
         if (!event || !event->semaphore || !m_Context.commonQueue)
             return;
 
+        if (m_SharedEvent && m_SharedEventListener)
+        {
+            std::lock_guard<std::mutex> lock(m_QueueMutex);
+            // Target the deferred frame command buffer if one is pending present,
+            // otherwise the most recently committed command buffer — zero extra CBs.
+            const uint64_t target = m_PendingCommitCommandBuffer
+                ? (m_SubmittedEventValue + 1)
+                : m_SubmittedEventValue;
+            event->targetValue.store(target, std::memory_order_release);
+            event->signaled.store(target == 0 || m_SharedEvent.signaledValue >= target,
+                std::memory_order_release);
+            return;
+        }
+
         event->signaled.store(false, std::memory_order_release);
 
         event->AddRef();
-
-        // The renderer uses event queries as per-frame fences. Put a marker
-        // command buffer after the already-submitted frame work on the same
-        // Metal queue; when this marker completes, all earlier frame commands
-        // are complete too and the frame slot can be reused.
 
         id<MTLCommandBuffer> commandBuffer = [m_Context.commonQueue commandBuffer];
         [commandBuffer addCompletedHandler:^(id<MTLCommandBuffer>) {
@@ -434,7 +536,21 @@ namespace nvrhi::metal3
     bool Device::pollEventQuery(IEventQuery* query)
     {
         EventQuery* event = static_cast<EventQuery*>(query);
-        return event && event->signaled.load(std::memory_order_acquire);
+        if (!event)
+            return false;
+        if (event->signaled.load(std::memory_order_acquire))
+            return true;
+        if (m_SharedEvent)
+        {
+            const uint64_t target = event->targetValue.load(std::memory_order_acquire);
+            if (m_SharedEvent.signaledValue >= target)
+            {
+                event->signaled.store(true, std::memory_order_release);
+                return true;
+            }
+            return false;
+        }
+        return false;
     }
 
     void Device::waitEventQuery(IEventQuery* query)
@@ -442,6 +558,36 @@ namespace nvrhi::metal3
         EventQuery* event = static_cast<EventQuery*>(query);
         if (!event || !event->semaphore)
             return;
+
+        if (event->signaled.load(std::memory_order_acquire))
+            return;
+
+        if (m_SharedEvent && m_SharedEventListener)
+        {
+            {
+                std::lock_guard<std::mutex> lock(m_QueueMutex);
+                if (m_PendingCommitCommandBuffer)
+                {
+                    commitCommandBufferLocked(m_PendingCommitCommandBuffer, nil);
+                    m_PendingCommitCommandBuffer = nil;
+                }
+            }
+
+            const uint64_t target = event->targetValue.load(std::memory_order_acquire);
+            if (m_SharedEvent.signaledValue < target)
+            {
+                while (dispatch_semaphore_wait(event->semaphore, DISPATCH_TIME_NOW) == 0) {}
+                dispatch_semaphore_t sem = event->semaphore;
+                [m_SharedEvent notifyListener:m_SharedEventListener
+                                      atValue:target
+                                        block:^(id<MTLSharedEvent>, uint64_t) {
+                    dispatch_semaphore_signal(sem);
+                }];
+                dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+            }
+            event->signaled.store(true, std::memory_order_release);
+            return;
+        }
 
         if (!event->signaled.load(std::memory_order_acquire))
             dispatch_semaphore_wait(event->semaphore, DISPATCH_TIME_FOREVER);
@@ -456,6 +602,7 @@ namespace nvrhi::metal3
             return;
 
         while (dispatch_semaphore_wait(event->semaphore, DISPATCH_TIME_NOW) == 0) {}
+        event->targetValue.store(0, std::memory_order_release);
         event->signaled.store(false, std::memory_order_release);
     }
 
@@ -799,11 +946,38 @@ namespace nvrhi::metal3
 
     uint64_t Device::executeCommandLists(nvrhi::ICommandList* const* pCommandLists, size_t numCommandLists, CommandQueue executionQueue)
     {
-        (void)pCommandLists;
-        (void)numCommandLists;
         (void)executionQueue;
-        static std::atomic<uint64_t> serial{1};
-        return serial.fetch_add(1, std::memory_order_relaxed);
+        std::lock_guard<std::mutex> lock(m_QueueMutex);
+        if (m_PendingCommitCommandBuffer)
+        {
+            commitCommandBufferLocked(m_PendingCommitCommandBuffer, nil);
+            m_PendingCommitCommandBuffer = nil;
+        }
+
+        uint64_t lastSerial = m_SubmittedEventValue;
+        for (size_t i = 0; i < numCommandLists; ++i)
+        {
+            auto* cmd = static_cast<CommandList*>(pCommandLists[i]);
+            if (!cmd)
+                continue;
+            id<MTLCommandBuffer> cb = cmd->takePendingCommandBuffer();
+            if (!cb)
+                continue;
+
+            const bool isLast = (i + 1 == numCommandLists);
+            if (isLast && m_DeferNextCommit)
+            {
+                m_DeferNextCommit = false;
+                m_PendingCommitCommandBuffer = cb;
+                lastSerial = m_SubmittedEventValue + 1;
+            }
+            else
+            {
+                commitCommandBufferLocked(cb, nil);
+                lastSerial = m_SubmittedEventValue;
+            }
+        }
+        return lastSerial;
     }
 
     void Device::queueWaitForCommandList(CommandQueue waitQueue, CommandQueue executionQueue, uint64_t instance)
