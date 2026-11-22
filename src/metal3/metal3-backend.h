@@ -819,6 +819,8 @@ namespace nvrhi::metal3
         bool updateTextureHandleForNativeTexture(
             ITexture* texture, ObjectType objectType, Object nativeTexture) override;
 
+        void deferNextCommitForPresent() override;
+        bool presentAndCommit(id<CAMetalDrawable> drawable) override;
         StagingTextureHandle createStagingTexture(const TextureDesc& d, CpuAccessMode cpuAccess) override;
         void *mapStagingTexture(IStagingTexture* tex, const TextureSlice& slice, CpuAccessMode cpuAccess, size_t *outRowPitch) override;
         void unmapStagingTexture(IStagingTexture* tex) override;
