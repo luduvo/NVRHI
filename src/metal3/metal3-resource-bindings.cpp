@@ -54,23 +54,15 @@ namespace nvrhi::metal3
         }
         return false;
     }
-    
+
     static bool argumentTypeMatchesResourceType(MscArgumentType argumentType, ResourceType resourceType)
     {
         switch (argumentType)
         {
         case MscArgumentType::SRV:
-            return resourceType == ResourceType::Texture_SRV ||
-                resourceType == ResourceType::TypedBuffer_SRV ||
-                resourceType == ResourceType::StructuredBuffer_SRV ||
-                resourceType == ResourceType::RawBuffer_SRV ||
-                resourceType == ResourceType::RayTracingAccelStruct;
+            return isSrvResourceType(resourceType);
         case MscArgumentType::UAV:
-            return resourceType == ResourceType::Texture_UAV ||
-                resourceType == ResourceType::TypedBuffer_UAV ||
-                resourceType == ResourceType::StructuredBuffer_UAV ||
-                resourceType == ResourceType::RawBuffer_UAV ||
-                resourceType == ResourceType::SamplerFeedbackTexture_UAV;
+            return isUavResourceType(resourceType);
         case MscArgumentType::CBV:
             return resourceType == ResourceType::ConstantBuffer ||
                 resourceType == ResourceType::VolatileConstantBuffer;
@@ -92,9 +84,8 @@ namespace nvrhi::metal3
     // the GPU reflected shader should match the same space too. else error out
     static bool layoutSpaceMayMatch(const BindingLayoutDesc& desc, uint32_t layoutIndex, uint32_t reflectedSpace)
     {
-        if (desc.registerSpace == reflectedSpace)
-            return true;
-        return false;
+        (void)layoutIndex;
+        return desc.registerSpace == reflectedSpace;
     }
 
     MetalStageBindingPlan createMetalStageBindingPlan(ShaderType stage, const MscShaderReflection& reflection)
@@ -123,7 +114,14 @@ namespace nvrhi::metal3
     // cpu side, and move to the next after filling a MetalBindingPlanEntry struct
     MetalStageBindingPlan resolveMetalStageBindingPlan(const MetalStageBindingPlan& reflectedPlan, const BindingLayoutVector& pipelineLayouts)
     {
+        static std::atomic<uint64_t> nextPlanId{ 1 };
+
         MetalStageBindingPlan plan = reflectedPlan;
+        plan.uniqueId = nextPlanId.fetch_add(1, std::memory_order_relaxed);
+        plan.hasVolatileConstantBuffer = false;
+        plan.usedLayoutMask = 0;
+        plan.srvCbvLayoutMask = 0;
+        plan.uavLayoutMask = 0;
 
         for (MetalBindingPlanEntry& entry : plan.entries)
         {
@@ -153,6 +151,20 @@ namespace nvrhi::metal3
                     entry.layoutItemIndex = itemIndex;
                     entry.layoutType = item.type;
                     entry.layoutMatched = true;
+                    if (layoutIndex < c_MaxBindingLayouts)
+                    {
+                        const uint8_t bit = uint8_t(1u << layoutIndex);
+                        plan.usedLayoutMask |= bit;
+                        if (entry.argumentType == MscArgumentType::UAV)
+                            plan.uavLayoutMask |= bit;
+                        else if (entry.argumentType == MscArgumentType::SRV || entry.argumentType == MscArgumentType::CBV)
+                            plan.srvCbvLayoutMask |= bit;
+                    }
+                    if (entry.argumentType == MscArgumentType::CBV &&
+                        entry.layoutType == ResourceType::VolatileConstantBuffer)
+                    {
+                        plan.hasVolatileConstantBuffer = true;
+                    }
                     break;
                 }
             }
@@ -160,6 +172,7 @@ namespace nvrhi::metal3
 
         return plan;
     }
+
     static MTLResourceUsage usageForBinding(ResourceType type)
     {
         switch (type)

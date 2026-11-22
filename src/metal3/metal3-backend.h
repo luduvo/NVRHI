@@ -92,9 +92,14 @@ namespace nvrhi::metal3
     // per shader stage binding plan; entries -> per resource plan
     struct MetalStageBindingPlan
     {
+        uint64_t uniqueId = 0;
         ShaderType stage = ShaderType::None;
         std::string debugName;
         bool valid = false;
+        bool hasVolatileConstantBuffer = false;
+        uint8_t usedLayoutMask = 0;
+        uint8_t srvCbvLayoutMask = 0;
+        uint8_t uavLayoutMask = 0;
         uint32_t resourceCount = 0;
         std::vector<MetalBindingPlanEntry> entries;
     };
