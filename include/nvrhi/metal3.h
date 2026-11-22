@@ -46,6 +46,12 @@ namespace nvrhi::metal3
         virtual bool updateTextureHandleForNativeTexture(
             nvrhi::ITexture* texture, ObjectType objectType, Object nativeTexture) = 0;
 
+        // hints that the next executeCommandLists call will be followed by
+        // presentAndCommit(), allowing event signaling and drawable presentation
+        // to share the frame's single MTLCommandBuffer
+        virtual void deferNextCommitForPresent() = 0;
+        virtual bool presentAndCommit(id<CAMetalDrawable> drawable) = 0;
+
         // virtual id<MTLDevice> getNativeDevice() const = 0;
         // virtual id<MTLCommandQueue> getNativeCommandQueue(CommandQueue queue) const = 0;
     };
