@@ -181,7 +181,14 @@ namespace nvrhi::vulkan
             .setBindingCount(uint32_t(vulkanLayoutBindings.size()))
             .setPBindings(vulkanLayoutBindings.data());
 
-        std::vector<vk::DescriptorBindingFlags> bindFlag(vulkanLayoutBindings.size(), vk::DescriptorBindingFlagBits::ePartiallyBound);
+        const bool updateAfterBind = isBindless && bindlessDesc.layoutType == BindlessLayoutDesc::LayoutType::Immutable &&
+            m_Context.extensions.bindless_update_after_bind;
+        vk::DescriptorBindingFlags bindingFlags = vk::DescriptorBindingFlagBits::ePartiallyBound;
+        if (updateAfterBind)
+            bindingFlags |= vk::DescriptorBindingFlagBits::eUpdateAfterBind | vk::DescriptorBindingFlagBits::eUpdateUnusedWhilePending;
+        std::vector<vk::DescriptorBindingFlags> bindFlag(vulkanLayoutBindings.size(), bindingFlags);
+        if (updateAfterBind)
+            descriptorSetLayoutInfo.setFlags(vk::DescriptorSetLayoutCreateFlagBits::eUpdateAfterBindPool);
 
         auto extendedInfo = vk::DescriptorSetLayoutBindingFlagsCreateInfo()
             .setBindingCount(uint32_t(vulkanLayoutBindings.size()))
@@ -666,6 +673,9 @@ namespace nvrhi::vulkan
             .setPoolSizeCount(uint32_t(poolSizes.size()))
             .setPPoolSizes(poolSizes.data())
             .setMaxSets(1);
+        if (layout->bindlessDesc.layoutType == BindlessLayoutDesc::LayoutType::Immutable &&
+            m_Context.extensions.bindless_update_after_bind)
+            poolInfo.setFlags(vk::DescriptorPoolCreateFlagBits::eUpdateAfterBind);
 
         vk::Result res = m_Context.device.createDescriptorPool(&poolInfo,
                                                              m_Context.allocationCallbacks,

@@ -159,6 +159,7 @@ namespace nvrhi::vulkan
             bool NV_device_diagnostics_config= false;
 #endif
             bool EXT_depth_clip_enable = false;
+            bool bindless_update_after_bind = false;
         } extensions;
 
         vk::PhysicalDeviceProperties physicalDeviceProperties;
