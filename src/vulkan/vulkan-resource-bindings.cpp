@@ -1038,6 +1038,23 @@ namespace nvrhi::vulkan
                 }
             }
 
+            auto bindlessDescriptorSet = [numRegularDescriptorSets, &inBindingLayouts](BindingLayout const* layout) -> uint32_t
+            {
+                if (layout->bindlessDesc.layoutType != BindlessLayoutDesc::LayoutType::Immutable ||
+                    layout->bindlessDesc.registerSpaces.size() != 1)
+                    return ~0u;
+                uint32_t const space = layout->bindlessDesc.registerSpaces[0].slot;
+                if (space >= numRegularDescriptorSets)
+                    return ~0u;
+                for (BindingLayoutHandle const& _other : inBindingLayouts)
+                {
+                    BindingLayout const* other = checked_cast<BindingLayout const*>(_other.Get());
+                    if (!other->isBindless && other->getDesc()->registerSpace == space)
+                        return ~0u;
+                }
+                return space;
+            };
+
             // Now create the layout
             outBindingLayouts.resize(numRegularDescriptorSets);
             outDescriptorSetIdxToBindingIdx.resize(numRegularDescriptorSets);
@@ -1050,8 +1067,14 @@ namespace nvrhi::vulkan
                 BindingLayout* layout = checked_cast<BindingLayout*>(inBindingLayouts[i].Get());
                 if (layout->isBindless)
                 {
+                    uint32_t const descriptorSetIdx = bindlessDescriptorSet(layout);
+                    if (descriptorSetIdx != ~0u && outBindingLayouts[descriptorSetIdx] == nullptr)
+                    {
+                        outBindingLayouts[descriptorSetIdx] = layout;
+                        outDescriptorSetIdxToBindingIdx[descriptorSetIdx] = i;
+                        continue;
+                    }
                     outBindingLayouts.push_back(layout);
-                    // Let's always put the bindless ones at the end.
                     outDescriptorSetIdxToBindingIdx.push_back(i);
                 }
                 else
