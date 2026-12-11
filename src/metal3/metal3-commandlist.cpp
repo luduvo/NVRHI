@@ -4398,7 +4398,29 @@ namespace nvrhi::metal3
             std::memcpy(m_PushConstants.data(), data, m_PushConstantSize);
     }
 
-    void CommandList::dispatchIndirect(uint32_t offsetBytes) { (void)offsetBytes; }
+    void CommandList::dispatchIndirect(uint32_t offsetBytes)
+    {
+        flushPendingIndirectDraws();
+        if (!m_CurrentComputeStateValid)
+        {
+            if (traceMetalRuntime())
+                m_Context.warning("[metal3-trace] dispatchIndirect skipped: compute state invalid");
+            return;
+        }
+        id<MTLComputeCommandEncoder> encoder = getOrCreateComputeEncoder();
+        auto* pipeline = static_cast<ComputePipeline*>(m_CurrentComputeState.pipeline);
+        auto* indirectBuffer = static_cast<Buffer*>(m_CurrentComputeState.indirectParams);
+        if (!encoder || !pipeline || !indirectBuffer || !indirectBuffer->buffer)
+        {
+            if (traceMetalRuntime())
+                m_Context.warning("[metal3-trace] dispatchIndirect skipped: encoder/pipeline/indirectParams missing");
+            return;
+        }
+        [encoder dispatchThreadgroupsWithIndirectBuffer:indirectBuffer->buffer
+                                   indirectBufferOffset:offsetBytes
+                                  threadsPerThreadgroup:pipeline->threadsPerGroup];
+    }
+    
     void CommandList::setMeshletState(const MeshletState& state) { m_CurrentMeshletState = state; m_CurrentMeshletStateValid = true; }
     void CommandList::dispatchMesh(uint32_t groupsX, uint32_t groupsY, uint32_t groupsZ) { (void)groupsX; (void)groupsY; (void)groupsZ; }
     void CommandList::dispatchMeshIndirect(uint32_t offsetBytes, uint32_t maxDrawCount) { (void)offsetBytes; (void)maxDrawCount; }
