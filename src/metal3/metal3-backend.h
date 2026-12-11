@@ -251,7 +251,7 @@ namespace nvrhi::metal3
         void beginCommandBuffer();
         void submitCommandBuffer(id<MTLCommandBuffer> commandBuffer);
         UploadAllocation suballocate(size_t size, size_t alignment);
-        size_t getChunkCount() const { return m_Chunks.size(); }
+        size_t getChunkCount() const;
 
     private:
         struct Chunk
@@ -263,15 +263,24 @@ namespace nvrhi::metal3
             uint64_t lastUsedSerial = 0;
         };
 
+        struct State
+        {
+            std::mutex mutex;
+            std::shared_ptr<ResidencyManager> residencyManager;
+            size_t defaultChunkSize = 0;
+            size_t maxWarmChunks = 3;
+            uint64_t completedSerial = 0;
+            size_t currentChunk = size_t(-1);
+            std::vector<Chunk> chunks;
+        };
+
         const MTL3Context& m_Context;
-        size_t m_DefaultChunkSize = 0;
         uint64_t m_SubmittedSerial = 0;
         uint64_t m_ActiveSerial = 0;
-        size_t m_CurrentChunk = size_t(-1);
-        std::shared_ptr<std::atomic<uint64_t>> m_CompletedSerial;
-        std::vector<Chunk> m_Chunks;
+        std::shared_ptr<State> m_State;
 
-        Chunk* findOrCreateChunk(size_t size, size_t alignment);
+        static void trimCompletedChunksLocked(State& state);
+        Chunk* findOrCreateChunkLocked(size_t size, size_t alignment);
     };
 
     // Persistent cross-frame cache for immutable (non-volatile) MSC descriptor tables.
@@ -368,6 +377,7 @@ namespace nvrhi::metal3
             NSUInteger capacity = 0;
             NSUInteger writeOffset = 0;
             uint8_t* cpuAddress = nullptr;  // only for shared pages
+            uint32_t idleFrames = 0;
         };
 
         struct IndirectCommandBufferKey
@@ -390,6 +400,7 @@ namespace nvrhi::metal3
             NSUInteger capacity = 0;    // maxCommandCount used at creation
             NSUInteger writeOffset = 0; // next free command index in this command buffer
             id<MTLIndirectCommandBuffer> commandBuffer = nil;
+            uint32_t idleFrames = 0;
         };
 
         struct FrameSlot
@@ -405,6 +416,7 @@ namespace nvrhi::metal3
         struct State
         {
             std::mutex mutex;
+            std::shared_ptr<ResidencyManager> residencyManager;
             std::vector<FrameSlot> slots;
         };
 

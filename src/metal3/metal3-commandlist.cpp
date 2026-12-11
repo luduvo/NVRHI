@@ -18,7 +18,7 @@ namespace nvrhi::metal3
     static constexpr uint32_t c_IrDrawArgumentsBindPoint = 4;
     static constexpr uint32_t c_IrRuntimeVertexBufferCount = 31;
     static constexpr size_t c_ArgumentTablePageSize = 1024 * 1024;
-    static constexpr size_t c_ArgumentTableInitialPageCount = 3;
+    static constexpr size_t c_ArgumentTableInitialPageCount = 0;
 
     static_assert(sizeof(EncodedDescriptorEntry) == sizeof(IRDescriptorTableEntry),
         "EncodedDescriptorEntry must match IRDescriptorTableEntry size");
@@ -1276,20 +1276,25 @@ namespace nvrhi::metal3
 
     // Upload buffers retain their historical 4 MiB minimum by default. Callers
     // may request a smaller dedicated page size for a different data class.
-    // m_CompletedSerial tracks which submitted command buffers have finished on the GPU
+    // Completed chunks above the warm cap (and any oversized burst chunks) are
+    // reclaimed immediately when Metal's completion handler fires so level-load
+    // upload bursts don't stay resident forever.
     UploadManager::UploadManager(const MTL3Context& context, size_t uploadChunkSize, size_t scratchMaxMem,
         bool isScratchBuffer, size_t minimumChunkSize, size_t initialChunkCount)
         : m_Context(context)
-        , m_DefaultChunkSize(std::max(uploadChunkSize, minimumChunkSize))
-        , m_CompletedSerial(std::make_shared<std::atomic<uint64_t>>(0))
+        , m_State(std::make_shared<State>())
     {
         (void)scratchMaxMem;
         (void)isScratchBuffer;
 
-        m_Chunks.reserve(initialChunkCount);
+        m_State->residencyManager = context.residencyManager;
+        m_State->defaultChunkSize = std::max(uploadChunkSize, minimumChunkSize);
+        m_State->maxWarmChunks = std::max<size_t>(3, initialChunkCount);
+
+        m_State->chunks.reserve(initialChunkCount);
         for (size_t index = 0; index < initialChunkCount; ++index)
         {
-            id<MTLBuffer> buffer = [m_Context.device newBufferWithLength:NSUInteger(m_DefaultChunkSize)
+            id<MTLBuffer> buffer = [m_Context.device newBufferWithLength:NSUInteger(m_State->defaultChunkSize)
                                                                   options:MTLResourceStorageModeShared];
             if (!buffer)
             {
@@ -1300,80 +1305,121 @@ namespace nvrhi::metal3
             Chunk chunk;
             chunk.buffer = buffer;
             chunk.cpuAddress = static_cast<uint8_t*>([buffer contents]);
-            chunk.size = m_DefaultChunkSize;
-            m_Chunks.push_back(chunk);
-            if (m_Context.residencyManager)
-                m_Context.residencyManager->addAllocation(buffer);
+            chunk.size = m_State->defaultChunkSize;
+            m_State->chunks.push_back(chunk);
+            if (m_State->residencyManager)
+                m_State->residencyManager->addAllocation(buffer);
         }
     }
 
     UploadManager::~UploadManager()
     {
-        if (m_Context.residencyManager)
+        std::lock_guard<std::mutex> lock(m_State->mutex);
+        if (m_State->residencyManager)
         {
-            for (const Chunk& chunk : m_Chunks)
+            for (const Chunk& chunk : m_State->chunks)
             {
                 if (chunk.buffer)
-                    m_Context.residencyManager->removeAllocation(chunk.buffer);
+                    m_State->residencyManager->removeAllocation(chunk.buffer);
             }
         }
+        m_State->chunks.clear();
+        m_State->currentChunk = size_t(-1);
     }
-    // called, from cmdList.open, and every upload allocation made during this command (when cmdList open) list gets tagged with m_ActiveSerial
+
+    size_t UploadManager::getChunkCount() const
+    {
+        std::lock_guard<std::mutex> lock(m_State->mutex);
+        return m_State->chunks.size();
+    }
+
+    void UploadManager::trimCompletedChunksLocked(State& state)
+    {
+        size_t warmKept = 0;
+        size_t index = 0;
+        while (index < state.chunks.size())
+        {
+            const Chunk& chunk = state.chunks[index];
+            const bool isCurrent = (index == state.currentChunk);
+            if (!isCurrent && chunk.lastUsedSerial <= state.completedSerial)
+            {
+                const bool isOversized = chunk.size > state.defaultChunkSize;
+                if (!isOversized && warmKept < state.maxWarmChunks)
+                {
+                    ++warmKept;
+                    ++index;
+                    continue;
+                }
+
+                if (state.residencyManager && chunk.buffer)
+                    state.residencyManager->removeAllocation(chunk.buffer);
+                state.chunks.erase(state.chunks.begin() + ptrdiff_t(index));
+                if (state.currentChunk != size_t(-1) && index < state.currentChunk)
+                    --state.currentChunk;
+                continue;
+            }
+            ++index;
+        }
+    }
+
+    // called from cmdList.open; every upload allocation made while open is tagged with m_ActiveSerial
     void UploadManager::beginCommandBuffer()
     {
+        std::lock_guard<std::mutex> lock(m_State->mutex);
         m_ActiveSerial = ++m_SubmittedSerial;
-        m_CurrentChunk = size_t(-1);
+        m_State->currentChunk = size_t(-1);
+        trimCompletedChunksLocked(*m_State);
     }
+
     /*
      * called from CommandList::close() before commit.
-     * It attaches a Metal completion handler: `[commandBuffer addCompletedHandler:...]`
-     * When the GPU finishes this command buffer, it updates: `m_CompletedSerial = submittedSerial;`
-    */
+     * Attaches a Metal completion handler that advances completedSerial and
+     * immediately trims excess/oversized completed chunks.
+     */
     void UploadManager::submitCommandBuffer(id<MTLCommandBuffer> commandBuffer)
     {
         if (!commandBuffer || m_ActiveSerial == 0)
             return;
 
+        {
+            std::lock_guard<std::mutex> lock(m_State->mutex);
+            m_State->currentChunk = size_t(-1);
+        }
         const uint64_t submittedSerial = m_ActiveSerial;
-        std::shared_ptr<std::atomic<uint64_t>> completedSerial = m_CompletedSerial;
+        std::shared_ptr<State> state = m_State;
         [commandBuffer addCompletedHandler:^(id<MTLCommandBuffer>) {
-            uint64_t previousValue = completedSerial->load(std::memory_order_relaxed);
-            while (previousValue < submittedSerial &&
-                !completedSerial->compare_exchange_weak(previousValue, submittedSerial,
-                    std::memory_order_release, std::memory_order_relaxed))
-            {
-            }
+            std::lock_guard<std::mutex> lock(state->mutex);
+            if (state->completedSerial < submittedSerial)
+                state->completedSerial = submittedSerial;
+            trimCompletedChunksLocked(*state);
         }];
     }
 
     /*
-     * this finds a chunk with enough free space, or creates a new one.
-    */
-    UploadManager::Chunk* UploadManager::findOrCreateChunk(size_t size, size_t alignment)
+     * finds a chunk with enough free space, or creates a new one.
+     */
+    UploadManager::Chunk* UploadManager::findOrCreateChunkLocked(size_t size, size_t alignment)
     {
-        if (m_CurrentChunk != size_t(-1))
+        if (m_State->currentChunk != size_t(-1))
         {
-            Chunk& chunk = m_Chunks[m_CurrentChunk];
-            // try the current chunk it it has room for data, if yes return chunk*
+            Chunk& chunk = m_State->chunks[m_State->currentChunk];
             if (alignUp(chunk.offset, alignment) + size <= chunk.size)
                 return &chunk;
         }
 
-        const uint64_t completedSerial = m_CompletedSerial->load(std::memory_order_acquire);
-        for (size_t index = 0; index < m_Chunks.size(); ++index)
+        const uint64_t completedSerial = m_State->completedSerial;
+        for (size_t index = 0; index < m_State->chunks.size(); ++index)
         {
-            Chunk& chunk = m_Chunks[index];
-            // try if the old chunks are free now, checked with the GPU sync; if yes return chunk
+            Chunk& chunk = m_State->chunks[index];
             if (chunk.lastUsedSerial <= completedSerial && size <= chunk.size)
             {
                 chunk.offset = 0;
-                m_CurrentChunk = index;
+                m_State->currentChunk = index;
                 return &chunk;
             }
         }
 
-        // if no free chunk found, create a new MTL buffer with the m_DefaultChunkSize, and return chunk from that memory
-        const size_t chunkSize = std::max(m_DefaultChunkSize, alignUp(size, alignment));
+        const size_t chunkSize = std::max(m_State->defaultChunkSize, alignUp(size, alignment));
         id<MTLBuffer> buffer = [m_Context.device newBufferWithLength:NSUInteger(chunkSize) options:MTLResourceStorageModeShared];
         if (!buffer)
         {
@@ -1385,14 +1431,14 @@ namespace nvrhi::metal3
         chunk.buffer = buffer;
         chunk.cpuAddress = static_cast<uint8_t*>([buffer contents]);
         chunk.size = chunkSize;
-        m_Chunks.push_back(chunk);
-        if (m_Context.residencyManager)
-            m_Context.residencyManager->addAllocation(buffer);
-        m_CurrentChunk = m_Chunks.size() - 1;
-        return &m_Chunks.back();
+        m_State->chunks.push_back(chunk);
+        if (m_State->residencyManager)
+            m_State->residencyManager->addAllocation(buffer);
+        m_State->currentChunk = m_State->chunks.size() - 1;
+        return &m_State->chunks.back();
     }
 
-    // public allocater, used for asking chunks
+    // public allocator, used for asking chunks
     UploadAllocation UploadManager::suballocate(size_t size, size_t alignment)
     {
         UploadAllocation allocation;
@@ -1402,7 +1448,8 @@ namespace nvrhi::metal3
         if (m_ActiveSerial == 0)
             beginCommandBuffer();
 
-        Chunk* chunk = findOrCreateChunk(size, alignment);
+        std::lock_guard<std::mutex> lock(m_State->mutex);
+        Chunk* chunk = findOrCreateChunkLocked(size, alignment);
         if (!chunk)
             return allocation;
 
@@ -1569,24 +1616,26 @@ namespace nvrhi::metal3
         // The renderer permits three frames in flight. Pages are created lazily
         // in these slots only when an indirect path actually needs them.
         // no one in their sane mind goes beyond 3; less than 3 is fine here
+        m_State->residencyManager = context.residencyManager;
         m_State->slots.resize(3);
     }
 
     TransientIndirectResourcePool::~TransientIndirectResourcePool()
     {
-        if (m_Context.residencyManager)
+        std::lock_guard<std::mutex> lock(m_State->mutex);
+        if (m_State->residencyManager)
         {
-            std::lock_guard<std::mutex> lock(m_State->mutex);
             for (const FrameSlot& slot : m_State->slots)
             {
                 for (const BufferPage& p : slot.sharedPages)
-                    if (p.buffer) m_Context.residencyManager->removeAllocation(p.buffer);
+                    if (p.buffer) m_State->residencyManager->removeAllocation(p.buffer);
                 for (const BufferPage& p : slot.privatePages)
-                    if (p.buffer) m_Context.residencyManager->removeAllocation(p.buffer);
+                    if (p.buffer) m_State->residencyManager->removeAllocation(p.buffer);
                 for (const PooledIndirectCommandBuffer& icb : slot.indirectCommandBuffers)
-                    if (icb.commandBuffer) m_Context.residencyManager->removeAllocation(icb.commandBuffer);
+                    if (icb.commandBuffer) m_State->residencyManager->removeAllocation(icb.commandBuffer);
             }
         }
+        m_State->slots.clear();
     }
 
     void TransientIndirectResourcePool::beginCommandBuffer()
@@ -1616,12 +1665,50 @@ namespace nvrhi::metal3
         slot.inFlight = true;
         slot.stats = {};
         slot.stats.usedOverflowSlot = slot.isOverflow;
-        for (BufferPage& page : slot.sharedPages)
-            page.writeOffset = 0;
-        for (BufferPage& page : slot.privatePages)
-            page.writeOffset = 0;
-        for (PooledIndirectCommandBuffer& icb : slot.indirectCommandBuffers)
-            icb.writeOffset = 0;
+
+        constexpr NSUInteger kDefaultPageSize = 1024 * 1024;
+        constexpr uint32_t kMaxIdleFrames = 4;
+        constexpr uint32_t kMaxOversizedIdleFrames = 2;
+
+        auto trimPages = [&](std::vector<BufferPage>& pages) {
+            auto it = pages.begin();
+            while (it != pages.end())
+            {
+                ++it->idleFrames;
+                const uint32_t limit = it->capacity > kDefaultPageSize ? kMaxOversizedIdleFrames : kMaxIdleFrames;
+                if (it->idleFrames >= limit)
+                {
+                    if (m_State->residencyManager && it->buffer)
+                        m_State->residencyManager->removeAllocation(it->buffer);
+                    it = pages.erase(it);
+                }
+                else
+                {
+                    it->writeOffset = 0;
+                    ++it;
+                }
+            }
+        };
+
+        trimPages(slot.sharedPages);
+        trimPages(slot.privatePages);
+
+        auto icbIt = slot.indirectCommandBuffers.begin();
+        while (icbIt != slot.indirectCommandBuffers.end())
+        {
+            ++icbIt->idleFrames;
+            if (icbIt->idleFrames >= kMaxIdleFrames)
+            {
+                if (m_State->residencyManager && icbIt->commandBuffer)
+                    m_State->residencyManager->removeAllocation(icbIt->commandBuffer);
+                icbIt = slot.indirectCommandBuffers.erase(icbIt);
+            }
+            else
+            {
+                icbIt->writeOffset = 0;
+                ++icbIt;
+            }
+        }
     }
 
     void TransientIndirectResourcePool::submitCommandBuffer(id<MTLCommandBuffer> commandBuffer)
@@ -1634,14 +1721,33 @@ namespace nvrhi::metal3
         [commandBuffer addCompletedHandler:^(id<MTLCommandBuffer>) {
             std::lock_guard<std::mutex> lock(state->mutex);
             if (slotIndex < state->slots.size())
-                state->slots[slotIndex].inFlight = false;
+            {
+                FrameSlot& slot = state->slots[slotIndex];
+                slot.inFlight = false;
+                if (slot.isOverflow)
+                {
+                    if (state->residencyManager)
+                    {
+                        for (const BufferPage& p : slot.sharedPages)
+                            if (p.buffer) state->residencyManager->removeAllocation(p.buffer);
+                        for (const BufferPage& p : slot.privatePages)
+                            if (p.buffer) state->residencyManager->removeAllocation(p.buffer);
+                        for (const PooledIndirectCommandBuffer& icb : slot.indirectCommandBuffers)
+                            if (icb.commandBuffer) state->residencyManager->removeAllocation(icb.commandBuffer);
+                    }
+                    slot.sharedPages.clear();
+                    slot.privatePages.clear();
+                    slot.indirectCommandBuffers.clear();
+                }
+            }
         }];
         m_ActiveSlot = size_t(-1);
     }
 
     TransientIndirectResourcePool::Stats TransientIndirectResourcePool::getActiveStats() const
     {
-        if (m_ActiveSlot == size_t(-1))
+        std::lock_guard<std::mutex> lock(m_State->mutex);
+        if (m_ActiveSlot == size_t(-1) || m_ActiveSlot >= m_State->slots.size())
             return {};
         Stats stats = m_State->slots[m_ActiveSlot].stats;
         stats.sharedPageCount = m_State->slots[m_ActiveSlot].sharedPages.size();
@@ -1654,7 +1760,8 @@ namespace nvrhi::metal3
         std::vector<BufferPage> FrameSlot::*pages)
     {
         TransientBufferAllocation allocation;
-        if (size == 0 || m_ActiveSlot == size_t(-1))
+        std::lock_guard<std::mutex> lock(m_State->mutex);
+        if (size == 0 || m_ActiveSlot == size_t(-1) || m_ActiveSlot >= m_State->slots.size())
             return allocation;
 
         FrameSlot& slot = m_State->slots[m_ActiveSlot];
@@ -1673,6 +1780,7 @@ namespace nvrhi::metal3
                 allocation.size = size;
                 allocation.cpuAddress = page.cpuAddress ? page.cpuAddress + offset : nullptr;
                 page.writeOffset = offset + alignedSize;
+                page.idleFrames = 0;
                 slot.stats.bytesReserved += size;
                 return allocation;
             }
@@ -1695,9 +1803,10 @@ namespace nvrhi::metal3
         page.cpuAddress = options == MTLResourceStorageModeShared
             ? static_cast<uint8_t*>([buffer contents]) : nullptr;
         page.writeOffset = alignedSize;
+        page.idleFrames = 0;
         pageList.push_back(page);
-        if (m_Context.residencyManager)
-            m_Context.residencyManager->addAllocation(buffer);
+        if (m_State->residencyManager)
+            m_State->residencyManager->addAllocation(buffer);
 
         if (options == MTLResourceStorageModeShared)
             ++slot.stats.sharedPagesCreated;
@@ -1742,7 +1851,8 @@ namespace nvrhi::metal3
             *wasCreated = false;
         if (capacityOut)
             *capacityOut = 0;
-        if (!descriptor || requiredCount == 0 || m_ActiveSlot == size_t(-1))
+        std::lock_guard<std::mutex> lock(m_State->mutex);
+        if (!descriptor || requiredCount == 0 || m_ActiveSlot == size_t(-1) || m_ActiveSlot >= m_State->slots.size())
             return nil;
 
         IndirectCommandBufferKey key;
@@ -1762,6 +1872,7 @@ namespace nvrhi::metal3
             {
                 const NSUInteger baseIndex = pooled.writeOffset;
                 pooled.writeOffset += requiredCount;
+                pooled.idleFrames = 0;
                 ++slot.stats.indirectCommandBuffersReused;
                 if (outBaseIndex)
                     *outBaseIndex = baseIndex;
@@ -1788,14 +1899,15 @@ namespace nvrhi::metal3
             m_Context.error("[metal3] failed to allocate transient indirect command buffer");
             return nil;
         }
-        if (m_Context.residencyManager)
-            m_Context.residencyManager->addAllocation(commandBuffer);
+        if (m_State->residencyManager)
+            m_State->residencyManager->addAllocation(commandBuffer);
 
         PooledIndirectCommandBuffer pooled;
         pooled.key = key;
         pooled.capacity = capacity;
         pooled.writeOffset = requiredCount;
         pooled.commandBuffer = commandBuffer;
+        pooled.idleFrames = 0;
         slot.indirectCommandBuffers.push_back(pooled);
         ++slot.stats.indirectCommandBuffersCreated;
         if (outBaseIndex)
